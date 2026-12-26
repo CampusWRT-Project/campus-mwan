@@ -284,11 +284,13 @@ fn main() {
     }
 
     eprintln!("campus-mwan: shutting down cleanly...");
+    // Run route/ECM cleanup and detach eBPF BEFORE waiting on prober threads so procd's
+    // SIGTERM grace window never kills mwan-core with stale ip rules left behind.
+    route_mgr.cleanup();
+    drop(engine);
     if let Some(p) = prober.take() {
         p.stop();
     }
-    route_mgr.cleanup();
-    drop(engine);
 }
 
 fn apply_health_update(
@@ -319,8 +321,13 @@ fn apply_health_update(
                     upd.rtt_us as f64 / 1000.0,
                     upd.loss_pct
                 );
-                if was_up && !upd.up && cfg.flush_ct_on_fail {
-                    route_mgr.flush_conntrack_for_wan(&w.dev);
+                if was_up && !upd.up {
+                    // Always evict NSS/ECM hardware flows bound to the failed WAN so
+                    // traffic reroutes immediately instead of stalling inside NSS firmware.
+                    route_mgr.defunct_ecm_for_wan(&w.dev);
+                    if cfg.flush_ct_on_fail {
+                        route_mgr.flush_conntrack_for_wan(&w.dev);
+                    }
                 }
             }
         }

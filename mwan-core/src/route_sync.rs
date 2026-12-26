@@ -14,6 +14,7 @@ const LOCAL_OUT_RULE_PREF: u32 = 1150;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ManagedSlot {
+    dev: String,
     table_id: u32,
     fwmark: u32,
     gateway: Option<Ipv4Addr>,
@@ -79,6 +80,9 @@ impl RouteManager {
             set_global_multiwan_arp_sysctls();
             self.global_arp_configured = true;
         }
+        // Keep Qualcomm NSS/ECM policy-routing offload synchronized even if ecm.ko
+        // loads asynchronously 20-60s after boot (e.g. IPQ50xx nss-dwmac-up).
+        sync_ecm_mwan3_compat();
 
         let existing_rules = read_ip_rules();
 
@@ -208,6 +212,7 @@ impl RouteManager {
             self.managed_slots.insert(
                 wan.slot,
                 ManagedSlot {
+                    dev: wan.dev.clone(),
                     table_id: wan.table_id,
                     fwmark: wan.fwmark,
                     gateway: gw,
@@ -225,6 +230,7 @@ impl RouteManager {
             .collect();
         for slot in stale {
             if let Some(old) = self.managed_slots.remove(&slot) {
+                self.defunct_ecm_for_wan(&old.dev);
                 let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
                 let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
                 while run_ip(&["rule", "del", "pref", &fw_pref]) {}
@@ -273,6 +279,38 @@ impl RouteManager {
         }
     }
 
+    /// Surgically evicts Qualcomm NSS/ECM hardware-accelerated flows bound to a failed
+    /// or removed WAN interface so failover redirects immediately instead of black-holing
+    /// existing connections inside NSS firmware. Safe no-op on non-ECM systems.
+    pub fn defunct_ecm_for_wan(&self, dev: &str) {
+        if !is_safe_iface_name(dev) {
+            return;
+        }
+        let by_iface = std::path::Path::new("/proc/sys/net/ecm/defunct_by_iface");
+        if by_iface.exists() {
+            if fs::write(by_iface, format!("{dev}\n")).is_ok() {
+                eprintln!("campus-mwan: defuncted NSS/ECM hardware flows on {dev} (defunct_by_iface)");
+                return;
+            }
+        }
+        let by_mac = std::path::Path::new("/proc/sys/net/ecm/defunct_by_mac");
+        if by_mac.exists() {
+            if let Ok(raw_mac) = fs::read_to_string(format!("/sys/class/net/{dev}/address")) {
+                let mac = raw_mac.trim();
+                if is_valid_mac_str(mac) && fs::write(by_mac, format!("{mac}\n")).is_ok() {
+                    eprintln!(
+                        "campus-mwan: defuncted NSS/ECM hardware flows on {dev} via MAC {mac}"
+                    );
+                    return;
+                }
+            }
+        }
+        let defunct_all = std::path::Path::new("/sys/kernel/debug/ecm/ecm_db/defunct_all");
+        if defunct_all.exists() && fs::write(defunct_all, b"1\n").is_ok() {
+            eprintln!("campus-mwan: defuncted all NSS/ECM flows after {dev} state change");
+        }
+    }
+
     /// Optional targeted conntrack flush ONLY for the failed WAN's IP (never global flush).
     pub fn flush_conntrack_for_wan(&self, dev: &str) {
         if let Some(wan_ip) = discover_iface_ipv4(dev) {
@@ -295,13 +333,14 @@ impl RouteManager {
             while run_ip(&["rule", "del", "pref", &pref]) {}
             self.installed_suppress = false;
         }
-        let slots: Vec<(u32, u32)> = self
+        let slots: Vec<(u32, u32, String)> = self
             .managed_slots
             .iter()
-            .map(|(&s, m)| (s, m.table_id))
+            .map(|(&s, m)| (s, m.table_id, m.dev.clone()))
             .collect();
         self.managed_slots.clear();
-        for (slot, tbl_id) in slots {
+        for (slot, tbl_id, dev) in slots {
+            self.defunct_ecm_for_wan(&dev);
             let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
             let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
             while run_ip(&["rule", "del", "pref", &fw_pref]) {}
@@ -421,6 +460,44 @@ fn set_global_multiwan_arp_sysctls() {
         );
         let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{scope}/arp_filter"), b"1\n");
     }
+}
+
+/// Ensures Qualcomm NSS/ECM respects `skb->mark` + source IP during route lookup so
+/// `campus-mwan` fwmark policy tables (`table 1000+slot`) accelerate cleanly on NSS.
+fn sync_ecm_mwan3_compat() {
+    let path = std::path::Path::new("/proc/sys/net/ecm/mwan3_enable");
+    if let Ok(cur) = fs::read_to_string(path) {
+        if cur.trim() != "1" && fs::write(path, b"1\n").is_ok() {
+            eprintln!("campus-mwan: enabled net.ecm.mwan3_enable=1 for NSS/ECM policy routing");
+        }
+    }
+}
+
+fn is_safe_iface_name(dev: &str) -> bool {
+    !dev.is_empty()
+        && dev.len() <= 15
+        && !dev.contains('/')
+        && !dev.contains("..")
+        && dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+fn is_valid_mac_str(mac: &str) -> bool {
+    let bytes = mac.as_bytes();
+    if bytes.len() != 17 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if i % 3 == 2 {
+            if b != b':' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    !mac.eq_ignore_ascii_case("00:00:00:00:00:00")
 }
 
 fn set_wan_iface_sysctls(dev: &str) {
@@ -641,5 +718,21 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         assert_eq!(pick_local_out_table(&wans, &[false, true], &slots), Some(1001));
         // Returns None when all WANs are down
         assert_eq!(pick_local_out_table(&wans, &[false, false], &slots), None);
+    }
+
+    #[test]
+    fn validates_iface_names_and_mac_strings_for_ecm_defunct() {
+        assert!(is_safe_iface_name("mdw1"));
+        assert!(is_safe_iface_name("eth0.35"));
+        assert!(is_safe_iface_name("pppoe-wan"));
+        assert!(!is_safe_iface_name(""));
+        assert!(!is_safe_iface_name("../eth0"));
+        assert!(!is_safe_iface_name("this_interface_name_is_too_long"));
+
+        assert!(is_valid_mac_str("00:e0:4c:6a:ad:b1"));
+        assert!(is_valid_mac_str("50:EC:50:7B:8C:DF"));
+        assert!(!is_valid_mac_str("00:00:00:00:00:00"));
+        assert!(!is_valid_mac_str("00:e0:4c:6a:ad"));
+        assert!(!is_valid_mac_str("00-e0-4c-6a-ad-b1"));
     }
 }

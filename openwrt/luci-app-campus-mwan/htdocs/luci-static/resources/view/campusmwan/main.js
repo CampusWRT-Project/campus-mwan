@@ -99,6 +99,7 @@ function normalizeMdRows(list) {
 			username: r.username || '',
 			password: r.password || '',
 			remark: r.remark || '',
+			parent_iface: r.parent_iface || '',
 			lines: Array.isArray(r.lines) ? r.lines : []
 		});
 	}
@@ -192,6 +193,7 @@ return view.extend({
 			'.cm-md-row-off{opacity:.48;}',
 			'.cm-md-inp{width:100%;max-width:230px;height:32px;padding:0 10px;border:1px solid rgba(128,128,128,.3);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;}',
 			'.cm-md-remark{width:100%;max-width:160px;height:32px;padding:0 9px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;font-size:12.5px;}',
+			'.cm-md-parent{height:32px;min-width:104px;max-width:135px;padding:0 6px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;font-size:12px;}',
 			'.cm-md-pwd{display:inline-flex;align-items:center;gap:4px;width:100%;max-width:250px;}',
 			'.cm-md-pwd .cm-md-inp{flex:1;max-width:none;}',
 			'.cm-md-ico{height:32px;padding:0 8px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;cursor:pointer;font-size:12px;opacity:.75;}',
@@ -217,7 +219,7 @@ return view.extend({
 		poll.add(this._pollFn, this._interval);
 	},
 
-	_renderMdLines: function(lines) {
+	_renderMdLines: function(lines, showParent) {
 		if (!lines || !lines.length)
 			return E('span', { 'style': 'opacity:.42;' }, '—');
 		return E('div', {}, lines.map(function(l) {
@@ -239,11 +241,15 @@ return view.extend({
 				cls = 'down';
 			}
 			var rtt = (l.mwan_online && l.rtt_ms > 0) ? (' ' + Number(l.rtt_ms).toFixed(1) + 'ms') : '';
-			return E('div', { 'class': 'cm-md-linerow' }, [
+			var items = [
 				E('span', { 'style': 'opacity:.78;' }, l.role_label),
-				E('span', { 'class': 'cm-mono' }, l.ip || l.dev),
-				E('span', { 'class': 'cm-md-badge ' + cls }, stateTxt + rtt)
-			]);
+				E('span', { 'class': 'cm-mono' }, l.ip || l.dev)
+			];
+			if (showParent && l.parent_dev) {
+				items.push(E('span', { 'class': 'cm-mono', 'style': 'opacity:.6;font-size:11px;' }, '@' + l.parent_dev));
+			}
+			items.push(E('span', { 'class': 'cm-md-badge ' + cls }, stateTxt + rtt));
+			return E('div', { 'class': 'cm-md-linerow' }, items);
 		}));
 	},
 
@@ -468,6 +474,7 @@ return view.extend({
 				dhcp_count: Math.min(10, Math.max(2, Number(mdInit.dhcp_count) || 2)),
 				parent_iface: mdInit.parent_iface || 'wan',
 				parent_dev: mdInit.parent_dev || 'eth1',
+				available_parents: Array.isArray(mdInit.available_parents) ? mdInit.available_parents : [],
 				mac_oui_mode: (mdInit.mac_oui_mode === 'local') ? 'local' : 'vendor',
 				balance_mode: mdInit.balance_mode || 'weighted',
 				sticky_mode: mdInit.sticky_mode || 'flow',
@@ -493,6 +500,10 @@ return view.extend({
 			var mdAdvOpen = false;
 			var mdStatusCells = [];
 			var mdTabBtns = {};
+			var hasMultiParents = function() {
+				return Array.isArray(mdState.available_parents) && mdState.available_parents.length > 1;
+			};
+			var mdParentColTh = E('th', { 'style': hasMultiParents() ? '' : 'display:none;' }, '物理口');
 
 			var mdTabDot = E('span', { 'class': 'cm-dot', 'style': 'color:#10b981;' + (mdState.enabled ? '' : 'display:none;') });
 			var syncSaveBtnLabel = function() {
@@ -641,9 +652,18 @@ return view.extend({
 				var ipOk = Number(sm.ip_ready) || 0;
 				var authOk = Number(sm.auth_running) || 0;
 				var mwOk = Number(sm.mwan_online) || 0;
+				var parentLabel = mdState.parent_dev || 'eth1';
+				if (hasMultiParents()) {
+					var pDevs = [];
+					mdState.available_parents.forEach(function(p) {
+						var lbl = p.iface + (p.dev && p.dev !== p.iface ? ('(' + p.dev + ')') : '');
+						if (pDevs.indexOf(lbl) < 0) pDevs.push(lbl);
+					});
+					if (pDevs.length) parentLabel = pDevs.join(' / ');
+				}
 
 				mdSummaryEl.textContent = mdState.enabled
-					? ('共 ' + tot + ' 条虚拟线路：已获 IP ' + ipOk + ' · 认证运行 ' + authOk + ' · 负载均衡在线 ' + mwOk + '（父网卡 ' + (mdState.parent_dev || 'eth1') + '）')
+					? ('共 ' + tot + ' 条虚拟线路：已获 IP ' + ipOk + ' · 认证运行 ' + authOk + ' · 负载均衡在线 ' + mwOk + '（父网卡 ' + parentLabel + '）')
 					: ('当前未启用单线多拨（填写账号后勾选上方开关并点保存，将自动创建虚拟网口并接管负载均衡）');
 
 				if (mdState.enabled) {
@@ -698,6 +718,8 @@ return view.extend({
 				mdAddBtn.textContent = '+ 添加账号 (' + count + '/10)';
 
 				mdStatusCells = [];
+				var showMultiP = hasMultiParents();
+				mdParentColTh.style.display = showMultiP ? '' : 'none';
 				var frag = document.createDocumentFragment();
 				for (var idx = 0; idx < count; idx++) {
 					(function(row, i) {
@@ -736,6 +758,32 @@ return view.extend({
 							'maxlength': '64',
 							'input': function(ev) { row.remark = ev.target.value; }
 						});
+						var parentOpts = [
+							E('option', {
+								'value': '',
+								'selected': !row.parent_iface ? 'selected' : null
+							}, '默认 (' + (mdState.parent_iface || 'wan') + ')')
+						];
+						var seenCurP = !row.parent_iface;
+						(mdState.available_parents || []).forEach(function(p) {
+							if (p.iface === row.parent_iface) seenCurP = true;
+							var pTxt = p.iface + (p.dev && p.dev !== p.iface ? (' (' + p.dev + ')') : '');
+							parentOpts.push(E('option', {
+								'value': p.iface,
+								'selected': row.parent_iface === p.iface ? 'selected' : null
+							}, pTxt));
+						});
+						if (!seenCurP && row.parent_iface) {
+							parentOpts.push(E('option', {
+								'value': row.parent_iface,
+								'selected': 'selected'
+							}, row.parent_iface));
+						}
+						var parentSel = E('select', {
+							'class': 'cm-md-parent',
+							'title': '指定该账号绑定的物理 WAN 接口（双墙口叠加时可分别绑定 wan 与 wan2）',
+							'change': function(ev) { row.parent_iface = ev.target.value; }
+						}, parentOpts);
 						var eyeBtn = E('button', {
 							'type': 'button',
 							'class': 'cm-md-ico',
@@ -753,13 +801,15 @@ return view.extend({
 								row.username = '';
 								row.password = '';
 								row.remark = '';
+								row.parent_iface = '';
 								usrInp.value = '';
 								pwdInp.value = '';
 								remInp.value = '';
+								parentSel.value = '';
 								updateMdTabBadges();
 							}
 						}, '×');
-						var stTd = E('td', { 'style': 'min-width:190px;' }, [self._renderMdLines(row.lines)]);
+						var stTd = E('td', { 'style': 'min-width:190px;' }, [self._renderMdLines(row.lines, showMultiP)]);
 						mdStatusCells[i] = stTd;
 
 						trEl = E('tr', { 'class': row.enabled ? '' : 'cm-md-row-off' }, [
@@ -767,6 +817,7 @@ return view.extend({
 							E('td', { 'class': 'cm-md-use' }, [useCb]),
 							E('td', {}, [usrInp]),
 							E('td', {}, [E('div', { 'class': 'cm-md-pwd' }, [pwdInp, eyeBtn])]),
+							E('td', { 'style': showMultiP ? '' : 'display:none;' }, [parentSel]),
 							stTd,
 							E('td', {}, [remInp]),
 							E('td', { 'style': 'width:40px;text-align:center;' }, [clrBtn])
@@ -784,10 +835,12 @@ return view.extend({
 					if (!cur || !cur.tabs) return;
 					mdState.summary = cur.summary || mdState.summary;
 					mdState.parent_dev = cur.parent_dev || mdState.parent_dev;
+					if (Array.isArray(cur.available_parents)) mdState.available_parents = cur.available_parents;
 					mdState.dhcp_lines = Array.isArray(cur.dhcp_lines) ? cur.dhcp_lines : [];
+					var showMultiP = hasMultiParents();
 					updateMdSummary();
 					mdDhcpStatusHost.innerHTML = '';
-					mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines));
+					mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines, showMultiP));
 					['both', 'wired', 'wireless'].forEach(function(m) {
 						var curRows = cur.tabs[m] || [];
 						for (var i = 0; i < 10; i++) {
@@ -795,7 +848,7 @@ return view.extend({
 							mdState.tabs[m][i].lines = lines;
 							if (m === mdActiveTab && mdStatusCells[i]) {
 								mdStatusCells[i].innerHTML = '';
-								mdStatusCells[i].appendChild(self._renderMdLines(lines));
+								mdStatusCells[i].appendChild(self._renderMdLines(lines, showMultiP));
 							}
 						}
 					});
@@ -831,8 +884,9 @@ return view.extend({
 							var p = r.password || '';
 							var en = (r.enabled === undefined) ? true : !!r.enabled;
 							var rem = (r.remark || '').trim();
+							var pif = (r.parent_iface || '').trim();
 							if (en && u && p) hasAnyEnabled = true;
-							payloadTabs[m].push({ enabled: en, username: u, password: p, remark: rem });
+							payloadTabs[m].push({ enabled: en, username: u, password: p, remark: rem, parent_iface: pif });
 						});
 					});
 
@@ -896,6 +950,7 @@ return view.extend({
 								E('th', { 'class': 'cm-md-use' }, '使用'),
 								E('th', {}, '校园网账号'),
 								E('th', {}, '密码'),
+								mdParentColTh,
 								E('th', {}, '当前线路状态'),
 								E('th', {}, '备注'),
 								E('th', { 'style': 'width:40px;text-align:center;' }, '')
