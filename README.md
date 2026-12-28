@@ -89,8 +89,8 @@ manage_routes=1
 flush_ct_on_fail=0
 
 # wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway]
-wan wan1 eth1 3 10 1000 tcp 223.5.5.5:53,119.29.29.29:53 2000 1000 3 2 -
-wan wan2 eth2 1 20 1001 tcp 223.5.5.5:53,119.29.29.29:53 2000 1000 3 2 -
+wan wan1 eth1 3 10 1000 tcp 223.5.5.5:443,1.12.12.12:443 2000 1000 3 2 -
+wan wan2 eth2 1 20 1001 tcp 223.5.5.5:443,1.12.12.12:443 2000 1000 3 2 -
 
 # Optional rules
 lpm 10.0.0.0/8 pin wan1 1

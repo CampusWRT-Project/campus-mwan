@@ -165,6 +165,7 @@ fn lookup_lpm_rule(dst_ip_host: u32) -> PolicyRule {
     }
 }
 
+#[allow(dead_code)]
 #[inline(never)]
 fn next_rr_seed(fallback_hash: u32) -> u32 {
     if let Some(ptr) = RR_CURSOR.get_ptr_mut(0) {
@@ -178,6 +179,8 @@ fn next_rr_seed(fallback_hash: u32) -> u32 {
     fallback_hash
 }
 
+// Deterministic sticky-key hashing ensures consistent WAN selection across CPUs and
+// after LRU eviction / failover without RR cursor contention.
 #[inline(never)]
 fn sticky_lookup_or_update(
     sticky_key: u32,
@@ -198,13 +201,8 @@ fn sticky_lookup_or_update(
                 }
                 return (1u64 << 32) | (prev_wan as u64);
             }
-            // Previous sticky WAN went DOWN: immediately re-elect a healthy WAN.
-            let seed = if eff_mode == MODE_WEIGHTED {
-                next_rr_seed(sticky_key)
-            } else {
-                sticky_key
-            };
-            let next_wan = select_wan_from_map(eff_mode, seed, wan_count);
+            // Previous sticky WAN went DOWN: deterministically re-elect a healthy WAN.
+            let next_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
             if next_wan >= 0 {
                 let fwmark = match WAN_TABLE.get_ptr(next_wan as u32) {
                     Some(w) => unsafe { (*w).fwmark },
@@ -220,12 +218,7 @@ fn sticky_lookup_or_update(
         }
     }
 
-    let seed = if eff_mode == MODE_WEIGHTED {
-        next_rr_seed(sticky_key)
-    } else {
-        sticky_key
-    };
-    let chosen = select_wan_from_map(eff_mode, seed, wan_count);
+    let chosen = select_wan_from_map(eff_mode, sticky_key, wan_count);
     if chosen >= 0 {
         let fwmark = match WAN_TABLE.get_ptr(chosen as u32) {
             Some(w) => unsafe { (*w).fwmark },

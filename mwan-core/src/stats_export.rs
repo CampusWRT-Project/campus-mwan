@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::net::Ipv4Addr;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,31 +29,31 @@ impl WanRuntimeState {
     }
 }
 
+struct PrevWanCounters {
+    wan_bytes: u64,
+    wan_pkts: u64,
+    dev_rx_bytes: u64,
+    dev_tx_bytes: u64,
+    dev_initialized: bool,
+}
+
 pub struct StatsExporter {
     start: Instant,
     last_tick: Instant,
     prev_global_bytes: u64,
     prev_global_pkts: u64,
-    prev_wan_bytes: Vec<u64>,
-    prev_wan_pkts: Vec<u64>,
-    prev_dev_rx_bytes: Vec<u64>,
-    prev_dev_tx_bytes: Vec<u64>,
-    dev_initialized: Vec<bool>,
+    prev_by_name: HashMap<String, PrevWanCounters>,
 }
 
 impl StatsExporter {
-    pub fn new(wan_count: usize) -> Self {
+    pub fn new(_wan_count: usize) -> Self {
         let now = Instant::now();
         Self {
             start: now,
             last_tick: now,
             prev_global_bytes: 0,
             prev_global_pkts: 0,
-            prev_wan_bytes: vec![0; wan_count],
-            prev_wan_pkts: vec![0; wan_count],
-            prev_dev_rx_bytes: vec![0; wan_count],
-            prev_dev_tx_bytes: vec![0; wan_count],
-            dev_initialized: vec![false; wan_count],
+            prev_by_name: HashMap::new(),
         }
     }
 
@@ -78,26 +81,20 @@ impl StatsExporter {
             0
         };
 
-        if self.prev_wan_bytes.len() != cfg.wans.len() {
-            self.prev_wan_bytes.resize(cfg.wans.len(), 0);
-            self.prev_wan_pkts.resize(cfg.wans.len(), 0);
-            self.prev_dev_rx_bytes.resize(cfg.wans.len(), 0);
-            self.prev_dev_tx_bytes.resize(cfg.wans.len(), 0);
-            self.dev_initialized.resize(cfg.wans.len(), false);
-        }
-
-        // Sample actual kernel NIC RX/TX byte counters per WAN so users see real download + upload throughput
-        // (mwan-ebpf runs on br-lan ingress and only counts pre-routing LAN->WAN marked traffic).
+        // Sample actual kernel NIC RX/TX byte counters per WAN keyed by WAN name so
+        // reordering/removing WANs on SIGHUP never produces cross-WAN throughput spikes.
         let mut dev_stats: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(cfg.wans.len());
         let mut total_dev_rx_bps: u64 = 0;
         let mut total_dev_tx_bps: u64 = 0;
-        for (i, wc) in cfg.wans.iter().enumerate() {
+        for wc in &cfg.wans {
             let cur_rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
             let cur_tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
-            let (rx_bps, tx_bps) = if valid_dt && self.dev_initialized[i] {
+            let prev = self.prev_by_name.get(&wc.name);
+            let (rx_bps, tx_bps) = if valid_dt && prev.is_some_and(|p| p.dev_initialized) {
+                let p = prev.unwrap();
                 (
-                    (cur_rx.saturating_sub(self.prev_dev_rx_bytes[i]) as f64 / dt_s) as u64,
-                    (cur_tx.saturating_sub(self.prev_dev_tx_bytes[i]) as f64 / dt_s) as u64,
+                    (cur_rx.saturating_sub(p.dev_rx_bytes) as f64 / dt_s) as u64,
+                    (cur_tx.saturating_sub(p.dev_tx_bytes) as f64 / dt_s) as u64,
                 )
             } else {
                 (0, 0)
@@ -105,12 +102,24 @@ impl StatsExporter {
             total_dev_rx_bps = total_dev_rx_bps.saturating_add(rx_bps);
             total_dev_tx_bps = total_dev_tx_bps.saturating_add(tx_bps);
             dev_stats.push((cur_rx, cur_tx, rx_bps, tx_bps));
-            if valid_dt || !self.dev_initialized[i] {
-                self.prev_dev_rx_bytes[i] = cur_rx;
-                self.prev_dev_tx_bytes[i] = cur_tx;
-                self.dev_initialized[i] = true;
+            if valid_dt || prev.is_none_or(|p| !p.dev_initialized) {
+                let entry = self
+                    .prev_by_name
+                    .entry(wc.name.clone())
+                    .or_insert(PrevWanCounters {
+                        wan_bytes: 0,
+                        wan_pkts: 0,
+                        dev_rx_bytes: cur_rx,
+                        dev_tx_bytes: cur_tx,
+                        dev_initialized: true,
+                    });
+                entry.dev_rx_bytes = cur_rx;
+                entry.dev_tx_bytes = cur_tx;
+                entry.dev_initialized = true;
             }
         }
+        self.prev_by_name
+            .retain(|name, _| cfg.wans.iter().any(|w| &w.name == name));
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -174,13 +183,16 @@ impl StatsExporter {
             }
             let rt = runtime.get(i);
             let cnt = wans.get(i).copied().unwrap_or_default();
+            let prev_w = self.prev_by_name.get(&wc.name);
             let bps = if valid_dt {
-                (cnt.bytes.saturating_sub(self.prev_wan_bytes[i]) as f64 / dt_s) as u64
+                let pb = prev_w.map(|p| p.wan_bytes).unwrap_or(0);
+                (cnt.bytes.saturating_sub(pb) as f64 / dt_s) as u64
             } else {
                 0
             };
             let pps = if valid_dt {
-                (cnt.pkts.saturating_sub(self.prev_wan_pkts[i]) as f64 / dt_s) as u64
+                let pp = prev_w.map(|p| p.wan_pkts).unwrap_or(0);
+                (cnt.pkts.saturating_sub(pp) as f64 / dt_s) as u64
             } else {
                 0
             };
@@ -225,8 +237,10 @@ impl StatsExporter {
             json.push('}');
 
             if valid_dt {
-                self.prev_wan_bytes[i] = cnt.bytes;
-                self.prev_wan_pkts[i] = cnt.pkts;
+                if let Some(entry) = self.prev_by_name.get_mut(&wc.name) {
+                    entry.wan_bytes = cnt.bytes;
+                    entry.wan_pkts = cnt.pkts;
+                }
             }
         }
         json.push_str("]}\n");
@@ -240,9 +254,17 @@ impl StatsExporter {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open stats tmp {} failed: {e}", tmp.display()))?;
+        f.write_all(json.as_bytes())
             .map_err(|e| format!("write stats tmp {} failed: {e}", tmp.display()))?;
+        drop(f);
         fs::rename(&tmp, path)
             .map_err(|e| format!("rename stats {} failed: {e}", path.display()))?;
         Ok(())

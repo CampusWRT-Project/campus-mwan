@@ -68,11 +68,43 @@ impl RouteManager {
         false
     }
 
+    /// One-time startup sweep for orphaned rules/tables left behind by an unclean exit (e.g. SIGKILL).
+    pub fn sweep_orphans(&self, wans: &[WanConfig], manage_routes: bool) {
+        if !manage_routes {
+            return;
+        }
+        let active_slots: BTreeSet<u32> = wans.iter().filter(|w| w.enabled).map(|w| w.slot).collect();
+        let active_tables: BTreeSet<u32> = wans
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.table_id)
+            .collect();
+        for slot in 0..24u32 {
+            if active_slots.contains(&slot) {
+                continue;
+            }
+            let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
+            let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
+            while run_ip(&["rule", "del", "pref", &fw_pref]) {}
+            while run_ip(&["rule", "del", "pref", &src_pref]) {}
+            let tbl = 1000 + slot;
+            if !active_tables.contains(&tbl) {
+                let _ = run_ip(&["route", "flush", "table", &tbl.to_string()]);
+            }
+        }
+    }
+
     /// Synchronizes Linux per-WAN routing tables (`table 1000+slot`), zero-gap `ip rule fwmark`
     /// + `from <wan_ip>` source rules, connected subnet routes, loose `rp_filter=2`, and
     /// same-subnet `macvlan` ARP isolation (`arp_ignore=1`, `arp_announce=2`, `arp_filter=1`).
     pub fn sync_routes(&mut self, wans: &[WanConfig], manage_routes: bool) {
         if !manage_routes {
+            if !self.managed_slots.is_empty()
+                || self.installed_suppress
+                || self.local_out_table.is_some()
+            {
+                self.cleanup();
+            }
             return;
         }
 
@@ -167,16 +199,32 @@ impl RouteManager {
                         &tbl,
                     ]);
                 }
+                let _ = run_ip(&[
+                    "route", "del", "unreachable", "default", "metric", "65535", "table", &tbl,
+                ]);
             } else if is_p2p_dev(&wan.dev) {
                 // Point-to-point / PPPoE / WireGuard WANs legitimately have no L3 gateway IP.
                 let _ = run_ip(&[
                     "route", "replace", "default", "dev", &wan.dev, "table", &tbl,
                 ]);
+                let _ = run_ip(&[
+                    "route", "del", "unreachable", "default", "metric", "65535", "table", &tbl,
+                ]);
+            } else {
+                // Prevent fwmark lookups for an unresolved/down non-P2P WAN table from
+                // falling through to `main` (which would leak pinned traffic onto another WAN).
+                let _ = run_ip(&["route", "del", "default", "metric", "0", "table", &tbl]);
+                let _ = run_ip(&[
+                    "route",
+                    "replace",
+                    "unreachable",
+                    "default",
+                    "metric",
+                    "65535",
+                    "table",
+                    &tbl,
+                ]);
             }
-            // Note: on broadcast Ethernet/macvlan without a DHCP gateway yet, intentionally do
-            // NOT install a gateway-less `default dev <dev>` route (which causes ARP failures
-            // for every external IP); the 2s fast-sync loop & hotplug will populate it as soon
-            // as DHCP finishes.
 
             let fw_pref_u32 = WAN_RULE_PREF_BASE + wan.slot;
             let prev = self.managed_slots.get(&wan.slot);

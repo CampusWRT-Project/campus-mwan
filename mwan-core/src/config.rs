@@ -358,6 +358,9 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
         };
 
         if rr.is_lpm {
+            if cfg.lpm_rules.len() >= 1024 {
+                continue;
+            }
             if let Some((net_host, prefix_len)) = parse_cidr_host(&rr.selector) {
                 cfg.lpm_rules.push(LpmPolicyEntry {
                     net_host,
@@ -366,8 +369,10 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     rule,
                 });
             }
-        } else if let Some(ip_host) = parse_ipv4_host(&rr.selector) {
-            cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
+        } else if cfg.client_rules.len() < 256 {
+            if let Some(ip_host) = parse_ipv4_host(&rr.selector) {
+                cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
+            }
         }
     }
 

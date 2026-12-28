@@ -209,10 +209,16 @@ return view.extend({
 		document.head.appendChild(s);
 	},
 
-	_schedulePoll: function(refreshFn) {
+	_schedulePoll: function(refreshFn, hostEl) {
 		if (this._pollFn) poll.remove(this._pollFn);
 		var self = this;
 		this._pollFn = function() {
+			if (hostEl && !document.body.contains(hostEl)) {
+				document.body.classList.remove('cm-md-active');
+				poll.remove(self._pollFn);
+				self._pollFn = null;
+				return Promise.resolve();
+			}
 			if (self._paused || document.hidden) return Promise.resolve();
 			return refreshFn();
 		};
@@ -1084,7 +1090,7 @@ return view.extend({
 		if (initial && initial.data)
 			updateUI(initial.data, initial.rtt || 0);
 		applyWorkspaceTab(workspaceTab);
-		this._schedulePoll(doRefresh);
+		this._schedulePoll(doRefresh, dashboardNode);
 
 		var m = new form.Map('campusmwan');
 		var s = m.section(form.NamedSection, 'main', '_dash');
@@ -1126,7 +1132,24 @@ return view.extend({
 		o.value('http', 'HTTP');
 		o.value('none', '禁用');
 		o.default = 'tcp';
-		o = s.option(form.Value, 'targets', _('探测目标（逗号分隔）')); o.default = '223.5.5.5:53,119.29.29.29:53';
+		o = s.option(form.Value, 'targets', _('探测目标（逗号分隔）')); o.default = '223.5.5.5:443,1.12.12.12:443';
+		o.validate = function(section_id, value) {
+			if (!value)
+				return true;
+			var modeEl = this.map.lookupOption('probe_mode', section_id);
+			var mode = modeEl && modeEl[0] ? modeEl[0].formvalue(section_id) : 'tcp';
+			if (mode === 'http' || mode === 'none')
+				return true;
+			var parts = value.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
+			for (var i = 0; i < parts.length; i++) {
+				var m = parts[i].match(/^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})(?::(\d{1,5}))?$/);
+				if (!m || +m[1] > 255 || +m[2] > 255 || +m[3] > 255 || +m[4] > 255)
+					return '探测目标格式无效：' + parts[i];
+				if (m[5] !== undefined && (+m[5] < 1 || +m[5] > 65535))
+					return '端口超出范围 (1-65535)：' + parts[i];
+			}
+			return true;
+		};
 		o = s.option(form.Value, 'interval_ms', _('间隔(ms)')); o.datatype = 'range(200,60000)'; o.default = '2000';
 		o = s.option(form.Value, 'down_count', _('离线次数')); o.datatype = 'range(1,20)'; o.default = '3';
 		o = s.option(form.Value, 'up_count', _('恢复次数')); o.datatype = 'range(1,20)'; o.default = '2';

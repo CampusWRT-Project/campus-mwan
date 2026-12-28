@@ -27,9 +27,44 @@ EOF
 		*.*.*.*) return 1 ;;
 	esac
 	for o in "$o1" "$o2" "$o3" "$o4"; do
+		case "$o" in
+			""|0[0-9]*) return 1 ;;
+		esac
 		[ "$o" -ge 0 ] 2>/dev/null && [ "$o" -le 255 ] 2>/dev/null || return 1
 	done
 	return 0
+}
+
+_prefix_to_mask() {
+	local p="$1" i=0 o mask=""
+	case "$p" in
+		""|*[!0-9]*) return 1 ;;
+	esac
+	[ "$p" -ge 0 ] && [ "$p" -le 32 ] || return 1
+	while [ "$i" -lt 4 ]; do
+		if [ "$p" -ge 8 ]; then
+			o=255
+			p=$((p - 8))
+		elif [ "$p" -gt 0 ]; then
+			o=$(( (256 - (1 << (8 - p))) & 255 ))
+			p=0
+		else
+			o=0
+		fi
+		mask="${mask}${mask:+.}${o}"
+		i=$((i + 1))
+	done
+	printf '%s' "$mask"
+}
+
+_sanitize_iface() {
+	local v
+	v="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._@-')"
+	case "$v" in
+		""|.|..) printf '' ; return 1 ;;
+	esac
+	[ "${#v}" -le 15 ] || { printf '' ; return 1; }
+	printf '%s' "$v"
 }
 
 _is_valid_cidr() {
@@ -81,7 +116,7 @@ _write_wan_entry() {
 	config_get metric "$cfg" metric "$((10 + MWAN_WAN_IDX * 10))"
 	config_get table_id "$cfg" table_id "$((1000 + MWAN_WAN_IDX))"
 	config_get probe_mode "$cfg" probe_mode "tcp"
-	config_get targets "$cfg" targets "223.5.5.5:53,119.29.29.29:53"
+	config_get targets "$cfg" targets "223.5.5.5:443,1.12.12.12:443"
 	config_get interval_ms "$cfg" interval_ms "2000"
 	config_get timeout_ms "$cfg" timeout_ms "1000"
 	config_get down_count "$cfg" down_count "3"
@@ -121,7 +156,7 @@ _write_wan_entry() {
 		"$(_sanitize_uint "$timeout_ms" 1000)" \
 		"$(_sanitize_uint "$down_count" 3)" \
 		"$(_sanitize_uint "$up_count" 2)" \
-		"$gw" >> "${MWAN_POLICY}.tmp"
+		"$gw" >> "$MWAN_POLICY_TMP"
 
 	MWAN_WAN_IDX=$((MWAN_WAN_IDX + 1))
 }
@@ -150,12 +185,12 @@ _write_policy_rule() {
 		client)
 			_is_valid_ipv4 "$match_val" || return 0
 			printf 'client %s %s %s %s\n' \
-				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "${MWAN_POLICY}.tmp"
+				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "$MWAN_POLICY_TMP"
 			;;
 		lpm|cidr)
 			_is_valid_cidr "$match_val" || return 0
 			printf 'lpm %s %s %s %s\n' \
-				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "${MWAN_POLICY}.tmp"
+				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "$MWAN_POLICY_TMP"
 			;;
 		*)
 			return 0
@@ -194,20 +229,11 @@ mwan_generate_policy() {
 		lan_subnet=""
 		network_get_subnet lan_subnet lan
 		prefix="${lan_subnet#*/}"
-		case "$prefix" in
-			8)  lan_mask="255.0.0.0" ;;
-			16) lan_mask="255.255.0.0" ;;
-			20) lan_mask="255.255.240.0" ;;
-			22) lan_mask="255.255.252.0" ;;
-			23) lan_mask="255.255.254.0" ;;
-			24) lan_mask="255.255.255.0" ;;
-			25) lan_mask="255.255.255.128" ;;
-			26) lan_mask="255.255.255.192" ;;
-			*)  lan_mask="255.255.255.0" ;;
-		esac
+		lan_mask="$(_prefix_to_mask "$prefix" 2>/dev/null || echo "255.255.255.0")"
 	fi
 
 	mkdir -p "$MWAN_DIR"
+	MWAN_POLICY_TMP="${MWAN_POLICY}.tmp.$$"
 	{
 		printf 'enabled=%s\n' "$(_sanitize_uint "$enabled" 0)"
 		printf 'mode=%s\n' "$mode"
@@ -218,12 +244,26 @@ mwan_generate_policy() {
 		printf 'preserve_mark=%s\n' "$(_sanitize_uint "$preserve_mark" 0)"
 		printf 'manage_routes=%s\n' "$(_sanitize_uint "$manage_routes" 1)"
 		printf 'flush_ct_on_fail=%s\n' "$(_sanitize_uint "$flush_ct_on_fail" 0)"
-	} > "${MWAN_POLICY}.tmp"
+	} > "$MWAN_POLICY_TMP"
 
 	MWAN_WAN_IDX=0
 	config_foreach _write_wan_entry interface
 	config_foreach _write_policy_rule rule
-	mv -f "${MWAN_POLICY}.tmp" "$MWAN_POLICY"
+	mv -f "$MWAN_POLICY_TMP" "$MWAN_POLICY"
+}
+
+_mwan_cleanup_rules() {
+	local slot
+	rm -f "$MWAN_STATS" "${MWAN_DIR}/active_iface"
+	while ip -4 rule del pref 900 2>/dev/null; do :; done
+	while ip -4 rule del pref 1150 2>/dev/null; do :; done
+	slot=0
+	while [ "$slot" -lt 24 ]; do
+		while ip -4 rule del pref "$((1000 + slot))" 2>/dev/null; do :; done
+		while ip -4 rule del pref "$((1100 + slot))" 2>/dev/null; do :; done
+		ip -4 route flush table "$((1000 + slot))" 2>/dev/null || true
+		slot=$((slot + 1))
+	done
 }
 
 start_service() {
@@ -234,10 +274,11 @@ start_service() {
 	[ -x "$MWAN_BIN" ] && [ -s "$MWAN_EBPF" ] || return 0
 
 	config_get iface main iface "br-lan"
-	iface="$(_sanitize_token "$iface")"
+	iface="$(_sanitize_iface "$iface")"
 	[ -n "$iface" ] || iface="br-lan"
 
 	mwan_generate_policy
+	printf '%s\n' "$iface" > "${MWAN_DIR}/active_iface"
 
 	procd_open_instance "mwan"
 	procd_set_param command "$MWAN_BIN" \
@@ -253,12 +294,24 @@ start_service() {
 	procd_close_instance
 }
 
+stop_service() {
+	_mwan_cleanup_rules
+}
+
 reload_service() {
 	config_load campusmwan
-	local enabled
+	local enabled iface prev_iface
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != "1" ]; then
 		stop
+		return 0
+	fi
+	config_get iface main iface "br-lan"
+	iface="$(_sanitize_iface "$iface")"
+	[ -n "$iface" ] || iface="br-lan"
+	prev_iface="$(cat "${MWAN_DIR}/active_iface" 2>/dev/null || true)"
+	if [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
+		restart
 		return 0
 	fi
 	mwan_generate_policy

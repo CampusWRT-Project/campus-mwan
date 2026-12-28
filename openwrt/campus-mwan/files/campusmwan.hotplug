@@ -25,4 +25,5 @@ if [ -x /etc/init.d/campusmwan ]; then
 	/etc/init.d/campusmwan reload >/dev/null 2>&1 || true
 fi
 
+trap - EXIT
 lock -u /tmp/campusmwan-hotplug.lock 2>/dev/null || true

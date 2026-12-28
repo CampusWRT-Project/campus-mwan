@@ -2,14 +2,14 @@
   "luci-app-campus-mwan": {
     "description": "Grant UCI and ubus RPC access for CampusMWAN and optional Single-Line Multi-Dial",
     "read": {
-      "uci": [ "campusmwan", "multidial", "network" ],
+      "uci": [ "campusmwan" ],
       "ubus": {
         "luci.campusmwan": [ "stats" ],
         "luci.multidial": [ "status" ]
       }
     },
     "write": {
-      "uci": [ "campusmwan", "multidial", "network", "firewall" ],
+      "uci": [ "campusmwan" ],
       "ubus": {
         "luci.campusmwan": [ "set_mode", "pin_client", "reload" ],
         "luci.multidial": [ "save_and_apply" ]
