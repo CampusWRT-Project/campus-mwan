@@ -5,7 +5,13 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
-use super::rules::field;
+use super::command::bounded_output;
+
+pub(super) fn field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
+    let mut words = line.split_whitespace();
+    words.find(|&word| word == field)?;
+    words.next()
+}
 
 // Tag our routes independently of table ownership. Never flush other protocols.
 pub(super) const PROTOCOL: &str = "242";
@@ -28,6 +34,8 @@ pub(super) struct Snapshot {
     pub rules: String,
     pub interfaces: BTreeMap<String, Interface>,
     pub tables: BTreeMap<u32, Vec<Route>>,
+    // Separate from owned entries so disposal cannot mutate foreign routes.
+    foreign: BTreeMap<u32, Vec<(String, u32)>>,
 }
 
 impl Snapshot {
@@ -54,6 +62,28 @@ impl Snapshot {
         for line in routes.lines() {
             if let Some((table, route)) = Route::parse(line) {
                 snapshot.tables.entry(table).or_default().push(route);
+            } else if let Some(table) = field(line, "table").and_then(|t| t.parse().ok()) {
+                let mut words = line.split_whitespace();
+                let Some(mut prefix) = words.next() else {
+                    continue;
+                };
+                if !matches!(prefix, "default" | "0.0.0.0/0") && !prefix.contains('.') {
+                    let Some(dest) = words.next() else { continue };
+                    prefix = dest;
+                }
+                let prefix = match prefix {
+                    "default" | "0.0.0.0/0" => "default".into(),
+                    host if !host.contains('/') => format!("{host}/32"),
+                    cidr => cidr.to_owned(),
+                };
+                let metric = field(line, "metric")
+                    .and_then(|m| m.parse().ok())
+                    .unwrap_or(0);
+                snapshot
+                    .foreign
+                    .entry(table)
+                    .or_default()
+                    .push((prefix, metric));
             }
         }
         for line in main.lines().skip(1) {
@@ -93,13 +123,61 @@ impl Snapshot {
         }
         snapshot
     }
+
+    pub fn interface(&self, dev: &str) -> Option<&Interface> {
+        self.interfaces.get(dev)
+    }
+
+    pub fn owned_routes(&self, table: u32) -> &[Route] {
+        self.tables
+            .get(&table)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn install(
+        &self,
+        table: u32,
+        route: &Route,
+        conflict: &mut Option<String>,
+        run: &mut impl FnMut(&[&str]) -> bool,
+    ) -> bool {
+        if let Some(reason) = self.conflict(table, route) {
+            conflict.get_or_insert(reason);
+            return false;
+        }
+        let observed = self.owned_routes(table);
+        if observed.contains(route) {
+            return true;
+        }
+        // Exclusive add also protects missing keys against a foreign writer
+        // racing our snapshot. Replace only previously owned keys.
+        let op = if observed.iter().any(|old| old.same_key(route)) {
+            "replace"
+        } else {
+            "add"
+        };
+        route.apply(table, op, run)
+    }
+
+    fn conflict(&self, table: u32, route: &Route) -> Option<String> {
+        let (dest, metric) = match route {
+            Route::Connected(prefix, ..) => (prefix.as_str(), 0),
+            Route::Default(..) => ("default", 0),
+            Route::Unreachable => ("default", 65535),
+        };
+        self.foreign
+            .get(&table)?
+            .iter()
+            .find(|(p, m)| p == dest && *m == metric)?;
+        Some(format!(
+            "foreign route conflict in table {table}: {dest} metric {metric}"
+        ))
+    }
 }
 
 pub(super) fn read_ip(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("ip")
-        .args(["-4", "-N"])
-        .args(args)
-        .output()
+    let out = bounded_output(Command::new("ip").args(["-4", "-N"]).args(args))
         .map_err(|e| format!("ip {}: {e}", args.join(" ")))?;
     if !out.status.success() || !out.stderr.is_empty() {
         return Err(format!(
@@ -190,7 +268,7 @@ impl Route {
                     source = ip.to_string();
                     args.extend(["src", &source]);
                 }
-                if gw.is_some() && operation == "replace" {
+                if gw.is_some() && operation != "del" {
                     args.push("onlink");
                 }
             }
@@ -202,7 +280,7 @@ impl Route {
         if run(&args) {
             return true;
         }
-        if operation != "replace" {
+        if operation == "del" {
             return false;
         }
         if let Some(i) = args.iter().position(|arg| *arg == "src") {

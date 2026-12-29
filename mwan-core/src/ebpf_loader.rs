@@ -146,6 +146,12 @@ impl MwanEbpfEngine {
                 };
                 wmap.set(slot as u32, state, 0)
                     .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
+                let actual = wmap
+                    .get(&(slot as u32), 0)
+                    .map_err(|e| format!("WAN_TABLE[{slot}] readback failed: {e}"))?;
+                if !same_state(&actual, &state) {
+                    return Err(format!("WAN_TABLE[{slot}] readback mismatch"));
+                }
                 *cached = state;
             }
             self.wan_count = cfg.global.wan_count;
@@ -177,6 +183,9 @@ impl MwanEbpfEngine {
             for entry in &cfg.client_rules {
                 cmap.insert(entry.ip_host, entry.rule, 0)
                     .map_err(|e| format!("CLIENT_POLICY insert failed: {e}"))?;
+                if cmap.get(&entry.ip_host, 0).ok() != Some(entry.rule) {
+                    return Err("CLIENT_POLICY readback mismatch".into());
+                }
             }
         }
 
@@ -207,6 +216,9 @@ impl MwanEbpfEngine {
                 let key = LpmKey::new(entry.prefix_len, ipv4_to_lpm_key(entry.net_host));
                 lmap.insert(&key, entry.rule, 0)
                     .map_err(|e| format!("POLICY_LPM insert {} failed: {e}", entry.cidr_str))?;
+                if lmap.get(&key, 0).ok() != Some(entry.rule) {
+                    return Err("POLICY_LPM readback mismatch".into());
+                }
             }
         }
 
@@ -228,6 +240,9 @@ impl MwanEbpfEngine {
             }
             gmap.set(0, gcfg, 0)
                 .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
+            if gmap.get(&0, 0).ok() != Some(gcfg) {
+                return Err("GLOBAL_CFG readback mismatch".into());
+            }
         }
 
         if mode_changed || slots_changed {
@@ -251,6 +266,25 @@ impl MwanEbpfEngine {
             .map_err(|e| format!("WAN_SCHED cast failed: {e}"))?;
         smap.set(0, sched, 0)
             .map_err(|e| format!("WAN_SCHED set failed: {e}"))?;
+        if smap.get(&0, 0).ok() != Some(sched) {
+            return Err("WAN_SCHED readback mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub fn verify_schedule(&self) -> Result<(), String> {
+        let map: Array<_, WanSchedule> = self
+            .bpf
+            .map("WAN_SCHED")
+            .ok_or_else(|| "WAN_SCHED map missing".to_string())?
+            .try_into()
+            .map_err(|e| format!("WAN_SCHED cast failed: {e}"))?;
+        let actual = map
+            .get(&0, 0)
+            .map_err(|e| format!("WAN_SCHED readback failed: {e}"))?;
+        if actual != self.schedule {
+            return Err("WAN_SCHED readback mismatch".into());
+        }
         Ok(())
     }
 
@@ -264,26 +298,37 @@ impl MwanEbpfEngine {
         if slot >= MAX_WANS as u32 {
             return Err(format!("invalid WAN slot {slot}"));
         }
-        {
-            let mut wmap: Array<_, WanState> = self
-                .bpf
-                .map_mut("WAN_TABLE")
-                .ok_or_else(|| "WAN_TABLE map missing".to_string())?
-                .try_into()
-                .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
-            let mut cur = self.wan_cache[slot as usize];
-            cur.up = u32::from(state.is_up());
-            cur.rtt_us = rtt_us;
-            wmap.set(slot, cur, 0)
-                .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
-            self.wan_cache[slot as usize] = cur;
-        }
+        let previous = self.wan_cache[slot as usize];
+        let mut cur = previous;
+        cur.up = u32::from(state.is_up());
+        cur.rtt_us = rtt_us;
+        self.set_wan(slot, cur)?;
+        self.wan_cache[slot as usize] = cur;
         let schedule = update_wan_schedule(&self.wan_cache, self.wan_count, &self.schedule);
         if schedule != self.schedule {
-            self.push_schedule(schedule)?;
+            if let Err(e) = self.push_schedule(schedule) {
+                self.wan_cache[slot as usize] = previous;
+                let restored = self.set_wan(slot, previous);
+                let scheduled = self.push_schedule(self.schedule);
+                if let Err(rollback) = restored.and(scheduled) {
+                    return Err(format!("{e}, health rollback failed: {rollback}"));
+                }
+                return Err(e);
+            }
             self.schedule = schedule;
         }
         Ok(())
+    }
+
+    fn set_wan(&mut self, slot: u32, value: WanState) -> Result<(), String> {
+        let mut wmap: Array<_, WanState> = self
+            .bpf
+            .map_mut("WAN_TABLE")
+            .ok_or_else(|| "WAN_TABLE map missing".to_string())?
+            .try_into()
+            .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
+        wmap.set(slot, value, 0)
+            .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))
     }
 
     /// Clears `STICKY_FLOW` entries when routing mode changes so new selection takes effect immediately.
@@ -359,6 +404,16 @@ impl MwanEbpfEngine {
     pub fn iface(&self) -> &str {
         &self.iface
     }
+}
+
+fn same_state(a: &WanState, b: &WanState) -> bool {
+    a.enabled == b.enabled
+        && a.up == b.up
+        && a.weight == b.weight
+        && a.metric == b.metric
+        && a.rtt_us == b.rtt_us
+        && a.fwmark == b.fwmark
+        && a.table_id == b.table_id
 }
 
 fn relative_totals(raw: WanCounters, offset: &mut Option<WanCounters>) -> WanCounters {

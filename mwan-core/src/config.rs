@@ -322,15 +322,15 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     up_count,
                 });
             }
-            "lpm" | "client" => {
+            "lpm" | "cidr" | "client" => {
                 // lpm <cidr> <pin|mode> <target> [fallback]
                 // client <ipv4> <pin|mode> <target> [fallback]
-                if parts.len() < 4 {
-                    continue;
+                if !(4..=5).contains(&parts.len()) {
+                    return Err(format!("line {}: invalid policy rule", line_no + 1));
                 }
                 let fallback = parts.get(4).map(|s| u32::from(parse_bool(s))).unwrap_or(1);
                 raw_rules.push(RawRule {
-                    is_lpm: parts[0] == "lpm",
+                    is_lpm: parts[0] != "client",
                     selector: parts[1].to_string(),
                     action_kind: parts[2].to_ascii_lowercase(),
                     target: parts[3].to_string(),
@@ -364,9 +364,12 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                         .ok()
                         .filter(|&i| (i as usize) < cfg.wans.len())
                 });
-                let Some(wan_idx) = slot else {
-                    continue;
-                };
+                let wan_idx = slot.ok_or_else(|| {
+                    format!(
+                        "unresolved WAN pin target '{}' for {}",
+                        rr.target, rr.selector
+                    )
+                })?;
                 PolicyRule {
                     action: RULE_ACTION_PIN,
                     wan_idx,
@@ -380,25 +383,28 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 mode: parse_mode(&rr.target),
                 fallback: 1,
             },
-            _ => continue,
+            _ => return Err(format!("invalid policy action '{}'", rr.action_kind)),
         };
 
         if rr.is_lpm {
             if cfg.lpm_rules.len() >= 1024 {
-                continue;
+                return Err("too many CIDR rules (maximum 1024)".into());
             }
-            if let Some((net_host, prefix_len)) = parse_cidr_host(&rr.selector) {
-                cfg.lpm_rules.push(LpmPolicyEntry {
-                    net_host,
-                    prefix_len,
-                    cidr_str: format!("{}/{}", format_ipv4_host(net_host), prefix_len),
-                    rule,
-                });
+            let (net_host, prefix_len) = parse_cidr_host(&rr.selector)
+                .ok_or_else(|| format!("invalid CIDR selector '{}'", rr.selector))?;
+            cfg.lpm_rules.push(LpmPolicyEntry {
+                net_host,
+                prefix_len,
+                cidr_str: format!("{}/{}", format_ipv4_host(net_host), prefix_len),
+                rule,
+            });
+        } else {
+            if cfg.client_rules.len() >= 256 {
+                return Err("too many client rules (maximum 256)".into());
             }
-        } else if cfg.client_rules.len() < 256 {
-            if let Some(ip_host) = parse_ipv4_host(&rr.selector) {
-                cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
-            }
+            let ip_host = parse_ipv4_host(&rr.selector)
+                .ok_or_else(|| format!("invalid client selector '{}'", rr.selector))?;
+            cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
         }
     }
 
@@ -527,6 +533,28 @@ wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
             assert!(
                 parse_config_str(&format!("wan w {dev} 1 10 1000 none - 1000 500 3 2 -")).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_pins_and_overflow_and_rebinds_names_on_reorder() {
+        let primary = "wan primary eth1 1 10 1000 none - 1000 500 3 2 -\n";
+        let backup = "wan backup pppoe-2 1 20 1001 none - 1000 500 3 2 -\n";
+        let pin = "client 192.0.2.1 pin backup 0\n";
+        assert!(parse_config_str(&format!("{primary}{pin}"))
+            .unwrap_err()
+            .contains("backup"));
+        for (first, second, slot) in [(primary, backup, 1), (backup, primary, 0)] {
+            let cfg = parse_config_str(&format!("{pin}{first}{second}")).unwrap();
+            assert_eq!(cfg.client_rules[0].rule.wan_idx, slot);
+            assert_eq!(cfg.client_rules[0].rule.fallback, 0);
+        }
+        for (rule, limit) in [(pin, 256), ("lpm 10.0.0.0/8 pin backup 0\n", 1024)] {
+            let full = format!("{backup}{}", rule.repeat(limit));
+            assert!(parse_config_str(&full).is_ok());
+            assert!(parse_config_str(&format!("{full}{rule}"))
+                .unwrap_err()
+                .contains("maximum"));
         }
     }
 

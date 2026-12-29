@@ -64,6 +64,8 @@ const methods = {
 					reason = 'stale';
 				else if (!data.enabled)
 					reason = 'disabled';
+				else if (data.degraded === true)
+					reason = 'degraded';
 				else if (!data.global.configured_wans)
 					reason = 'empty';
 				else if (!data.global.healthy_wans)
@@ -74,6 +76,8 @@ const methods = {
 			if (!data || !data.enabled || age < -5 || age >= 10) {
 				return {
 					running: false,
+					degraded: false, degraded_reason: '',
+					effective_configured_wans: 0, effective_healthy_wans: 0,
 					reason,
 					age_s: age,
 					ts: data?.ts ?? null,
@@ -92,6 +96,13 @@ const methods = {
 					wans: []
 				};
 			}
+			// Older producers publish only logical counts. Keep those snapshots usable.
+			data.degraded = data.degraded === true;
+			data.degraded_reason = type(data.degraded_reason) == 'string' ? data.degraded_reason : '';
+			if (type(data.effective_configured_wans) != 'int')
+				data.effective_configured_wans = data.global.configured_wans;
+			if (type(data.effective_healthy_wans) != 'int')
+				data.effective_healthy_wans = data.global.healthy_wans;
 			data.running = true;
 			data.age_s = age;
 			data.reason = reason;

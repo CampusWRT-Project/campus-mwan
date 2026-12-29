@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
@@ -58,8 +59,59 @@ struct SlotStats {
     totals: WanCounters,
     bytes: Rate,
     packets: Rate,
+}
+
+#[derive(Default)]
+struct DeviceStats {
     rx: Rate,
     tx: Rate,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    rx_bps: u64,
+    tx_bps: u64,
+}
+
+fn sample_devices(
+    devices: &mut BTreeMap<String, DeviceStats>,
+    cfg: &LoadedConfig,
+    elapsed: Duration,
+    mut read: impl FnMut(&str, &str) -> Option<u64>,
+) -> (u64, u64) {
+    let names: BTreeSet<_> = cfg.wans.iter().map(|wan| wan.dev.as_str()).collect();
+    devices.retain(|name, _| names.contains(name.as_str()));
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    for name in names {
+        let dev = devices.entry(name.to_owned()).or_default();
+        dev.rx_bytes = read(name, "rx_bytes");
+        dev.tx_bytes = read(name, "tx_bytes");
+        dev.rx_bps = dev.rx.sample(dev.rx_bytes, elapsed);
+        dev.tx_bps = dev.tx.sample(dev.tx_bytes, elapsed);
+        rx = rx.saturating_add(dev.rx_bps);
+        tx = tx.saturating_add(dev.tx_bps);
+    }
+    (rx, tx)
+}
+
+fn effective_paths(
+    cfg: &LoadedConfig,
+    gateways: &[Option<Ipv4Addr>],
+    include: impl Fn(usize) -> bool,
+) -> usize {
+    let mut paths = BTreeMap::<&str, BTreeSet<Ipv4Addr>>::new();
+    for (i, wan) in cfg
+        .wans
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| w.enabled && include(*i))
+    {
+        let known = paths.entry(&wan.dev).or_default();
+        if let Some(gw) = gateways.get(i).copied().flatten().or(wan.gateway) {
+            known.insert(gw);
+        }
+    }
+    // An unknown gateway does not prove another path on the same device.
+    paths.values().map(|known| known.len().max(1)).sum()
 }
 
 pub struct StatsExporter {
@@ -68,6 +120,8 @@ pub struct StatsExporter {
     bytes: Rate,
     packets: Rate,
     slots: Vec<SlotStats>,
+    devices: BTreeMap<String, DeviceStats>,
+    degraded_reason: Option<String>,
 }
 
 impl StatsExporter {
@@ -78,18 +132,21 @@ impl StatsExporter {
             bytes: Rate::default(),
             packets: Rate::default(),
             slots: Vec::new(),
+            devices: BTreeMap::new(),
+            degraded_reason: None,
         }
     }
 
     pub fn write_atomic(
         &mut self,
         path: &Path,
-        iface: &str,
+        (iface, reason): (&str, Option<String>),
         cfg: &LoadedConfig,
         runtime: &[WanRuntimeState],
         gateways: &[Option<Ipv4Addr>],
         (global, wans): (Option<GlobalCounters>, &[Option<WanCounters>]),
     ) -> Result<(), String> {
+        self.degraded_reason = reason;
         let json = self.render(iface, cfg, runtime, gateways, (global, wans));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
@@ -133,9 +190,8 @@ impl StatsExporter {
         }
         let g = self.global;
         self.slots.resize_with(cfg.wans.len(), SlotStats::default);
-        let mut total_dev_rx_bps: u64 = 0;
-        let mut total_dev_tx_bps: u64 = 0;
-        let mut dev_stats = Vec::with_capacity(cfg.wans.len());
+        let (total_dev_rx_bps, total_dev_tx_bps) =
+            sample_devices(&mut self.devices, cfg, elapsed, read_dev_stat_bytes);
         for (wc, slot) in cfg.wans.iter().zip(&mut self.slots) {
             if slot.name != wc.name || slot.dev != wc.dev {
                 *slot = SlotStats {
@@ -144,13 +200,6 @@ impl StatsExporter {
                     ..Default::default()
                 };
             }
-            let rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
-            let tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
-            let rx_bps = slot.rx.sample(rx, elapsed);
-            let tx_bps = slot.tx.sample(tx, elapsed);
-            total_dev_rx_bps = total_dev_rx_bps.saturating_add(rx_bps);
-            total_dev_tx_bps = total_dev_tx_bps.saturating_add(tx_bps);
-            dev_stats.push((rx, tx, rx_bps, tx_bps));
         }
 
         let ts = SystemTime::now()
@@ -165,6 +214,10 @@ impl StatsExporter {
             .filter(|(i, w)| w.enabled && runtime.get(*i).is_some_and(|r| r.state.is_up()))
             .count();
 
+        let effective_configured_wans = effective_paths(cfg, gateways, |_| true);
+        let effective_healthy_wans = effective_paths(cfg, gateways, |i| {
+            runtime.get(i).is_some_and(|r| r.state.is_up())
+        });
         let mut json = String::with_capacity(2048);
         json.push('{');
         json.push_str(&format!("\"ts\":{ts},"));
@@ -187,6 +240,12 @@ impl StatsExporter {
         json.push_str(&format!("\"manage_routes\":{},", cfg.manage_routes));
         json.push_str(&format!("\"flush_ct_on_fail\":{},", cfg.flush_ct_on_fail));
 
+        json.push_str(&format!("\"effective_configured_wans\":{effective_configured_wans},\"effective_healthy_wans\":{effective_healthy_wans},"));
+        json.push_str(&format!(
+            "\"degraded\":{},\"degraded_reason\":\"{}\",",
+            self.degraded_reason.is_some(),
+            escape_json(self.degraded_reason.as_deref().unwrap_or_default())
+        ));
         json.push_str("\"global\":{");
         json.push_str(&format!("\"total_pkts\":{},", g.total_pkts));
         json.push_str(&format!("\"total_bytes\":{},", g.total_bytes));
@@ -226,12 +285,14 @@ impl StatsExporter {
                 slot.totals = value;
             }
             let cnt = slot.totals;
-            let (rx, tx, dev_rx_bps, dev_tx_bps) = dev_stats[i];
+            let dev = &self.devices[&wc.dev];
+            let (rx, tx) = (dev.rx_bytes, dev.tx_bytes);
+            let (dev_rx_bps, dev_tx_bps) = (dev.rx_bps, dev.tx_bps);
             let dev_rx_bytes = rx
-                .or_else(|| slot.rx.baseline.map(|b| b.0))
+                .or_else(|| dev.rx.baseline.map(|b| b.0))
                 .unwrap_or_default();
             let dev_tx_bytes = tx
-                .or_else(|| slot.tx.baseline.map(|b| b.0))
+                .or_else(|| dev.tx.baseline.map(|b| b.0))
                 .unwrap_or_default();
             let gw_str = gateways
                 .get(i)
@@ -394,13 +455,78 @@ mod tests {
     }
 
     #[test]
+    fn capacity_counts_paths_but_traffic_counts_devices_once() {
+        let mut cfg = crate::config::parse_config_str("wan a mdw1 1 10 1000 none - 1000 500 3 2 -\nwan b mdw1 1 20 1001 none - 1000 500 3 2 -").unwrap();
+        let runtime = vec![WanRuntimeState::new(LinkState::Up); 2];
+        let mut exporter = StatsExporter::new();
+        let gw = Some(Ipv4Addr::new(10, 0, 0, 1));
+        let other = Some(Ipv4Addr::new(10, 0, 0, 2));
+        let mut reads = 0;
+        for second in 0..2 {
+            let rates = sample_devices(
+                &mut exporter.devices,
+                &cfg,
+                Duration::from_secs(second),
+                |dev, stat| {
+                    assert_eq!(dev, "mdw1");
+                    reads += 1;
+                    Some(second * if stat == "rx_bytes" { 123 } else { 456 })
+                },
+            );
+            assert_eq!(rates, (123 * second, 456 * second));
+        }
+        assert_eq!(reads, 4);
+        for gateways in [[gw, gw], [None, None], [None, gw]] {
+            let json = exporter.render("br-lan", &cfg, &runtime, &gateways, (None, &[]));
+            assert!(json.contains("\"healthy_wans\":2,\"configured_wans\":2"));
+            assert!(json.contains("\"effective_configured_wans\":1,\"effective_healthy_wans\":1"));
+            if gateways == [gw, gw] {
+                assert_eq!(json.matches("\"gateway\":\"10.0.0.1\"").count(), 2);
+            }
+        }
+        assert_eq!(effective_paths(&cfg, &[gw, other], |_| true), 2);
+        for (a, b) in [("mdw1", "mdw2"), ("pppoe-w1", "pppoe-w2")] {
+            cfg.wans[0].dev = a.into();
+            cfg.wans[1].dev = b.into();
+            let json = exporter.render("br-lan", &cfg, &runtime, &[], (None, &[]));
+            assert!(json.contains("\"effective_configured_wans\":2,\"effective_healthy_wans\":2"));
+            assert_eq!(effective_paths(&cfg, &[], |i| i == 1), 1);
+        }
+    }
+
+    #[test]
+    fn alias_snapshot_retains_every_legacy_field() {
+        let cfg = crate::config::parse_config_str("manage_routes=0\nwan first mw-fixture 1 10 1000 none - 1000 500 3 2 192.0.2.1\nwan alias mw-fixture 1 20 1001 none - 1000 500 3 2 192.0.2.1").unwrap();
+        let runtime = vec![WanRuntimeState::new(LinkState::Up); 2];
+        let mut exporter = StatsExporter::new();
+        let json = exporter.render(
+            "lan",
+            &cfg,
+            &runtime,
+            &[],
+            (
+                Some(GlobalCounters::default()),
+                &[Some(WanCounters::default()); 2],
+            ),
+        );
+        // Captured from the old and new daemons with only wall time normalized.
+        let normalized = format!("{{\"ts\":0,{}", json.split_once(',').unwrap().1);
+        assert_eq!(
+            normalized,
+            include_str!("../tests/fixtures/alias-capacity.json")
+        );
+        let legacy = normalized.replace("\"effective_configured_wans\":1,\"effective_healthy_wans\":1,\"degraded\":false,\"degraded_reason\":\"\",","");
+        assert_eq!(legacy, include_str!("../tests/fixtures/alias-legacy.json"));
+    }
+
+    #[test]
     fn stats_publication_reports_an_unusable_parent() {
         // A regular file cannot be used as a directory. This fails before any write.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/stats.json");
         let mut exporter = StatsExporter::new();
         let result = exporter.write_atomic(
             &path,
-            "br-lan",
+            ("br-lan", None),
             &LoadedConfig::default(),
             &[],
             &[],

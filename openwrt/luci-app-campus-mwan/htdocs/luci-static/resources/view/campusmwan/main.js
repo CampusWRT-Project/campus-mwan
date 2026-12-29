@@ -30,6 +30,20 @@ const callMdSaveApply = rpc.declare({
 	expect: {}
 });
 
+function multidialResult(res) {
+	const detail = res && res.error ? ' · ' + res.error : '';
+	if (res && (res.pending || res.state === 'pending' || res.status === 'pending'))
+		return ['warning', (res.saved ? '多拨配置已保存，等待应用' : '多拨配置等待应用') + detail];
+	if (res && res.saved && (!res.ok || res.applied === false || res.state === 'failed' || res.state === 'saved'))
+		return ['warning', (res.error || res.state === 'failed' || (res.ok === false && res.state !== 'saved') ? '多拨配置已保存，应用失败' : '多拨配置已保存，尚未生效') + detail];
+	if (!res || !res.ok || res.state === 'failed')
+		return ['error', '多拨配置保存或应用失败' + detail];
+	if (res.enabled == null)
+		return ['info', '多拨配置已应用'];
+	const extra = res.cg_mode_switched ? '（CampusGuard 已切换为单终端模式）' : '';
+	return ['info', res.enabled ? '已应用多拨配置，虚拟线路 ' + (res.line_count || 0) + ' 条' + extra : '已关闭单线多拨'];
+}
+
 const MD_TABS = [
 	{
 		id: 'both',
@@ -306,7 +320,7 @@ return view.extend({
 		var self = this;
 		var initial = (loaded && loaded[0]) ? loaded[0] : { data: {}, rtt: 0 };
 		var mdInit = (loaded && loaded[1]) ? loaded[1] : null;
-		var hasMd = !!mdInit;
+		var hasMd = !!(mdInit && mdInit.tabs && typeof mdInit.tabs === 'object');
 
 		var statusPill = E('span', { 'class': 'cm-pill warn' }, [E('span', { 'class': 'cm-dot' }), E('span', {}, '加载中...')]);
 		var modePill = E('span', { 'class': 'cm-pill info' }, '模式: -');
@@ -343,7 +357,7 @@ return view.extend({
 		var intSel = E('select', {
 			'change': function(ev) {
 				self._interval = Math.max(1, parseInt(ev.target.value, 10) || 2);
-				self._schedulePoll(doRefresh);
+				self._schedulePoll(doRefresh, dashboardNode);
 			}
 		}, [
 			E('option', { 'value': '1' }, '1s 刷新'),
@@ -369,6 +383,7 @@ return view.extend({
 		var kSticky = mkKpi('会话粘滞命中率', '#8b5cf6');
 		var kFailover = mkKpi('故障自动切换 / 规则命中', '#f59e0b');
 		var wanGrid = E('div', { 'class': 'cm-wans' });
+		const warning = E('div', { 'class': 'cm-md-banner', 'style': 'display:none;overflow-wrap:anywhere' });
 
 		var updateUI = function(d, rtt) {
 			d = d || {};
@@ -376,9 +391,17 @@ return view.extend({
 			const wans = Array.isArray(d.wans) ? d.wans : [];
 			var rules = d.rules || {};
 
-			const status = healthLabel(d.reason);
+			const status = d.degraded ? '策略同步异常' : healthLabel(d.reason);
+			const effective = d.effective_healthy_wans;
+			const issues = [];
+			if (d.degraded)
+				issues.push(d.degraded_reason || '策略同步异常，请检查服务日志');
+			if (Number.isInteger(effective) && effective < g.healthy_wans)
+				issues.push('部分 WAN 共享出口设备或使用别名，' + g.healthy_wans + ' 条健康线路仅对应 ' + effective + ' 个独立出口');
+			warning.textContent = issues.join(' · ');
+			warning.style.display = issues.length ? '' : 'none';
 			const age = d.age_s == null ? '' : ' · 数据年龄 ' + d.age_s + ' 秒';
-			statusPill.className = 'cm-pill ' + (d.reason === 'healthy' ? 'ok' : 'warn');
+			statusPill.className = 'cm-pill ' + (!d.degraded && d.reason === 'healthy' ? 'ok' : 'warn');
 			statusPill.lastChild.textContent = status + (d.running ? ' · ' + d.iface : '') + age;
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms';
 			if (!d.running) {
@@ -399,12 +422,15 @@ return view.extend({
 				'粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s === 0 ? '不限时' : (d.sticky_timeout_s || 600) + 's') + ')';
 			rttPill.textContent += ' · 运行 ' + fmtDuration(d.uptime_s || 0);
 			kHealth.v.textContent = g.healthy_wans + ' / ' + g.configured_wans;
-			kHealth.r.textContent = status;
+			kHealth.r.textContent = status + (Number.isInteger(effective) ? ' · 独立健康出口 ' + effective : '');
 			kHealth.s.textContent = '累计无可用出口 ' + fmtNum(g.no_wan_up) + ' 包 · 本地绕过 ' + fmtNum(g.bypassed_local) + ' 包';
 
 			var hasDevStats = wans.some(function(w) { return w.dev_rx_bytes !== undefined; });
 			var totDevRx = 0, totDevTx = 0;
+			const seenDevices = new Set();
 			wans.forEach(function(w) {
+				if (w.dev && seenDevices.has(w.dev)) return;
+				if (w.dev) seenDevices.add(w.dev);
 				totDevRx += Number(w.dev_rx_bytes) || 0;
 				totDevTx += Number(w.dev_tx_bytes) || 0;
 			});
@@ -907,9 +933,11 @@ return view.extend({
 			};
 
 			refreshMdOnly = function() {
-				if (self._mdSaving) return Promise.resolve();
+				if (!hasMd || !mdPanel.isConnected || self._mdSaving) return Promise.resolve();
 				return callMdStatus().then(function(cur) {
-					if (self._mdSaving || !cur || !cur.tabs) return;
+					if (self._mdSaving) return;
+					if (!cur || !cur.tabs || typeof cur.tabs !== 'object')
+						throw new Error('invalid multi-dial status');
 					mdState.summary = cur.summary || mdState.summary;
 					mdState.parent_dev = cur.parent_dev || mdState.parent_dev;
 					if (Array.isArray(cur.available_parents)) mdState.available_parents = cur.available_parents;
@@ -998,15 +1026,8 @@ return view.extend({
 						self._mdSaving = false;
 						mdSaveBtn.disabled = false;
 						syncSaveBtnLabel();
-						if (res && res.ok) {
-							var extraCg = res.cg_mode_switched ? '（已自动将 CampusGuard 从双终端分流切为单终端模式，避免冲突锁死 2 线）' : '';
-							var msg = res.enabled
-								? ('单线多拨已生效：自动创建 ' + (res.line_count || 0) + ' 条虚拟线路，已启动认证并接管 CampusMWAN 负载均衡。' + extraCg)
-								: '已关闭单线多拨并回退为单线模式。';
-							ui.addNotification(null, E('p', msg), 'info');
-						} else {
-							ui.addNotification(null, E('p', '应用失败：' + ((res && res.error) || '未知错误')), 'error');
-						}
+						const [level, message] = multidialResult(res);
+						ui.addNotification(null, E('p', message), level);
 						doRefresh();
 						window.setTimeout(doRefresh, 2500);
 					}).catch(function(err) {
@@ -1120,7 +1141,9 @@ return view.extend({
 			var t0 = performance.now();
 			self._pollTick++;
 			var p1 = callStats().then(function(data) {
-				updateUI(data || {}, performance.now() - t0);
+				if (!data || !data.global || !Array.isArray(data.wans))
+					throw new Error('invalid MWAN status');
+				updateUI(data, performance.now() - t0);
 			}).catch(() => {
 				statusPill.className = 'cm-pill warn';
 				statusPill.lastChild.textContent = '状态刷新失败，显示上次数据';
@@ -1152,6 +1175,7 @@ return view.extend({
 				E('div', { 'class': 'cm-ctrls' }, [statusPill, modePill, stickyPill, mdTopPill]),
 				rttPill
 			]),
+			warning,
 			E('div', { 'class': 'cm-grid' }, [kHealth.node, kRate.node, kSticky.node, kFailover.node]),
 			wanGrid
 		];

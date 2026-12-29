@@ -118,6 +118,7 @@ trait ProbeRound {
 fn probe_wan_once(
     wan: &WanConfig,
     seq: u16,
+    state: LinkState,
     stop: &AtomicBool,
     round: &mut impl ProbeRound,
 ) -> Option<u32> {
@@ -126,9 +127,13 @@ fn probe_wan_once(
         return Some(0);
     }
     let budget = Duration::from_millis(wan.timeout_ms);
-    // Give the rotating primary a head start, but start all alternatives
-    // within the first half of the budget, even when the primary is silent.
-    let stagger = (budget / 2 / count as u32).min(Duration::from_millis(100));
+    // Recovery needs consecutive successes. Give every in-flight alternate
+    // the full round budget, even when the rotating primary stays silent.
+    let stagger = if state.is_up() {
+        (budget / 2 / count as u32).min(Duration::from_millis(100))
+    } else {
+        Duration::ZERO
+    };
     let mut launched = 0;
     while !stop.load(Ordering::Relaxed) {
         let now = round.elapsed();
@@ -246,6 +251,7 @@ impl Worker {
                     let sample = probe_wan_once(
                         &wan,
                         seq,
+                        sm.state,
                         &cancelled,
                         &mut socket::Round::new(&wan, ident, seq, tick),
                     );
@@ -471,6 +477,8 @@ mod tests {
         elapsed: Duration,
         attempts: Vec<String>,
         responds: Option<&'a str>,
+        delay_ms: Option<u64>,
+        due: Option<Duration>,
         stop: Option<&'a AtomicBool>,
     }
 
@@ -483,19 +491,18 @@ mod tests {
         }
         fn launch(&mut self, target: &str) {
             self.attempts.push(target.to_owned());
+            if self.responds == Some(target) {
+                self.due = Some(self.elapsed + Duration::from_millis(self.delay_ms.unwrap_or(20)));
+            }
             if let Some(stop) = self.stop {
                 stop.store(true, Ordering::Relaxed);
             }
         }
         fn wait(&mut self, timeout: Duration) -> Option<u32> {
             assert!(timeout <= Duration::from_millis(100));
-            if self
-                .attempts
-                .iter()
-                .any(|t| Some(t.as_str()) == self.responds)
-            {
-                self.elapsed += Duration::from_millis(20);
-                return Some(20_000);
+            if let Some(due) = self.due.filter(|due| *due <= self.elapsed + timeout) {
+                self.elapsed = due;
+                return Some(self.delay_ms.unwrap_or(20) as u32 * 1000);
             }
             self.elapsed += timeout;
             None
@@ -519,17 +526,26 @@ mod tests {
             stop: Some(&stop),
             ..Default::default()
         };
-        assert_eq!(probe_wan_once(&wan, 1, &stop, &mut round), None);
+        assert_eq!(
+            probe_wan_once(&wan, 1, LinkState::Up, &stop, &mut round),
+            None
+        );
         assert!(round.attempts.is_empty());
         stop.store(false, Ordering::Relaxed);
-        assert_eq!(probe_wan_once(&wan, 1, &stop, &mut round), None);
+        assert_eq!(
+            probe_wan_once(&wan, 1, LinkState::Up, &stop, &mut round),
+            None
+        );
         assert_eq!(round.attempts, [wan.targets[1].as_str()]);
         stop.store(false, Ordering::Relaxed);
         let mut round = FakeRound {
             responds: Some(&wan.targets[0]),
             ..Default::default()
         };
-        assert_eq!(probe_wan_once(&wan, 1, &stop, &mut round), Some(20_000));
+        assert_eq!(
+            probe_wan_once(&wan, 1, LinkState::Up, &stop, &mut round),
+            Some(20_000)
+        );
         assert_eq!(round.elapsed.as_millis(), 120);
     }
 
@@ -550,7 +566,7 @@ mod tests {
             let mut serial = Duration::ZERO;
             for i in 0..wan.down_count {
                 let mut round = FakeRound::default();
-                let sample = probe_wan_once(&wan, i as u16, &stop, &mut round);
+                let sample = probe_wan_once(&wan, i as u16, sm.state, &stop, &mut round);
                 assert_eq!(round.attempts.len(), wan.targets.len());
                 let last = i + 1 == wan.down_count;
                 assert_eq!(sm.record(sample), last);
@@ -574,11 +590,45 @@ mod tests {
                     responds: Some(&wan.targets[0]),
                     ..Default::default()
                 };
-                let sample = probe_wan_once(&wan, i, &stop, &mut round);
+                let sample = probe_wan_once(&wan, i, sm.state, &stop, &mut round);
                 assert_eq!(sample, Some(20_000));
                 assert_eq!(sm.record(sample), i == 1);
             }
             assert!(sm.state.is_up());
+        }
+    }
+
+    #[test]
+    fn recovery_gives_slow_alternates_the_full_deadline_in_either_order() {
+        let stop = AtomicBool::new(false);
+        let mut wan = test_wan();
+        for budget in [100, 150] {
+            wan.timeout_ms = budget;
+            for peer in &wan.targets {
+                let mut sm = HealthStateMachine::new(LinkState::Down, 3, 2);
+                for seq in 0..2 {
+                    let mut round = FakeRound {
+                        responds: Some(peer),
+                        delay_ms: Some(87),
+                        ..Default::default()
+                    };
+                    let sample = probe_wan_once(&wan, seq, sm.state, &stop, &mut round);
+                    assert_eq!(sample, Some(87_000));
+                    assert_eq!(round.elapsed.as_millis(), 87);
+                    assert_eq!(sm.record(sample), seq == 1);
+                }
+                assert_eq!(sm.state, LinkState::Up);
+                let mut round = FakeRound::default();
+                assert_eq!(
+                    probe_wan_once(&wan, 0, LinkState::Down, &stop, &mut round),
+                    None
+                );
+                assert_eq!(round.elapsed, Duration::from_millis(budget));
+                println!(
+                    "recovery peer {peer}: Up in 2 x 87 ms, silent {:?}",
+                    round.elapsed
+                );
+            }
         }
     }
 

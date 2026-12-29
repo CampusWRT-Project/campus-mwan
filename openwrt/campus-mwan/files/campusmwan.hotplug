@@ -16,6 +16,9 @@
     *) [ "$(uci -q get "campusmwan.$INTERFACE")" = "interface" ] || exit 0 ;;
   esac
 
+  MWAN_SUSPEND_FILE="${MWAN_SUSPEND_FILE:-/tmp/campus-mwan/suspended}"
+  [ ! -f "$MWAN_SUSPEND_FILE" ] || exit 0
+
   lock_file=/var/lock/campusmwan-hotplug.lock
   pending="$lock_file.pending"
   urgent="$lock_file.down"
@@ -27,6 +30,7 @@
   drain_events() (
     lock "$lock_file" || exit 1
     trap 'lock -u "$lock_file"' EXIT
+    retries=0
     while [ -f "$pending" ]; do
       for tick in 1 2 3 4 5; do
         rm -f "$pending" || exit 1
@@ -39,9 +43,18 @@
         [ -f "$pending" ] || break
       done
       rm -f "$urgent" || exit 1
+      [ ! -f "$MWAN_SUSPEND_FILE" ] || {
+        rm -f "$pending" "$urgent"
+        exit 0
+      }
       if ! /etc/init.d/campusmwan reload; then
         logger -t campusmwan "Reload failed after $ACTION on $INTERFACE"
-        exit 1
+        : > "$pending" || exit 1
+        [ "$retries" -lt 3 ] || exit 1
+        sleep "$((1 << retries))"
+        retries=$((retries + 1))
+      else
+        retries=0
       fi
     done
   )

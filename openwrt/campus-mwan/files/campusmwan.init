@@ -11,6 +11,7 @@ STOP=12
 MWAN_BIN="/usr/bin/mwan-core"
 MWAN_EBPF="/usr/lib/campus-mwan/mwan-ebpf"
 MWAN_DIR="/tmp/campus-mwan"
+MWAN_SUSPEND_FILE="${MWAN_SUSPEND_FILE:-/tmp/campus-mwan/suspended}"
 MWAN_POLICY="${MWAN_DIR}/policy.conf"
 MWAN_STATS="${MWAN_DIR}/mwan_stats.json"
 
@@ -101,6 +102,7 @@ _write_wan_entry() {
 	local cfg="$1"
 	local en dev weight metric table_id probe_mode targets interval_ms timeout_ms down_count up_count gw
 
+	MWAN_NAMES="$MWAN_NAMES $cfg"
 	config_get_bool en "$cfg" enabled 1
 	[ "$en" = "1" ] || return 0
 
@@ -167,7 +169,24 @@ _write_wan_entry() {
 		"$(_sanitize_uint "$up_count" 2)" \
 		"$gw" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
 
+	MWAN_ACTIVE="$MWAN_ACTIVE $name"
+	MWAN_DEVICES="$MWAN_DEVICES $dev"
 	MWAN_WAN_IDX=$((MWAN_WAN_IDX + 1))
+}
+
+_mwan_pin_exists() {
+	# Never resolve a missing named section through another WAN's device alias.
+	case " $MWAN_ACTIVE " in *" $1 "*) return 0 ;; esac
+	case " $MWAN_NAMES " in *" $1 "*) return 1 ;; esac
+	case " $MWAN_DEVICES " in *" $1 "*) return 0 ;; esac
+	case "$1" in ""|*[!0-9]*) return 1 ;; esac
+	[ "$1" -lt "$MWAN_WAN_IDX" ] 2>/dev/null
+}
+
+_mwan_rule_error() {
+	logger -t campusmwan "Rejected rule $1: $2"
+	MWAN_POLICY_ERROR=1
+	return 1
 }
 
 _write_policy_rule() {
@@ -183,28 +202,35 @@ _write_policy_rule() {
 	config_get target "$cfg" target ""
 	config_get_bool fallback "$cfg" fallback 1
 
+	if [ -z "$target" ] || [ "$target" != "$(_sanitize_token "$target")" ]; then
+		_mwan_rule_error "$cfg" "invalid target"
+		return 1
+	fi
 	case "$action" in
-		pin|mode) ;;
-		*) return 0 ;;
+		pin) _mwan_pin_exists "$target" || {
+			_mwan_rule_error "$cfg" "unresolved WAN pin target $target"
+			return 1
+		} ;;
+		mode) ;;
+		*) _mwan_rule_error "$cfg" "invalid action"; return 1 ;;
 	esac
-	target="$(_sanitize_token "$target")"
-	[ -n "$target" ] || return 0
-
 	case "$rtype" in
 		client)
-			_is_valid_ipv4 "$match_val" || return 0
-			printf 'client %s %s %s %s\n' \
-				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
-			;;
+			MWAN_CLIENTS=$((MWAN_CLIENTS + 1))
+			if [ "$MWAN_CLIENTS" -gt 256 ] || ! _is_valid_ipv4 "$match_val"; then
+				_mwan_rule_error "$cfg" "invalid client address or more than 256 client rules"
+				return 1
+			fi ;;
 		lpm|cidr)
-			_is_valid_cidr "$match_val" || return 0
-			printf 'lpm %s %s %s %s\n' \
-				"$match_val" "$action" "$target" "$(_sanitize_uint "$fallback" 1)" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
-			;;
-		*)
-			return 0
-			;;
+			rtype=lpm
+			MWAN_CIDRS=$((MWAN_CIDRS + 1))
+			if [ "$MWAN_CIDRS" -gt 1024 ] || ! _is_valid_cidr "$match_val"; then
+				_mwan_rule_error "$cfg" "invalid CIDR or more than 1024 CIDR rules"
+				return 1
+			fi ;;
+		*) _mwan_rule_error "$cfg" "invalid type"; return 1 ;;
 	esac
+	printf '%s %s %s %s %s\n' "$rtype" "$match_val" "$action" "$target" "$fallback" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
 }
 
 # The policy and state files are consumed by privileged services.
@@ -267,7 +293,8 @@ mwan_generate_policy() (
 		printf 'flush_ct_on_fail=%s\n' "$(_sanitize_uint "$flush_ct_on_fail" 0)"
 	} > "$MWAN_POLICY_TMP" || return 1
 
-	MWAN_WAN_IDX=0
+	MWAN_NAMES="" MWAN_ACTIVE="" MWAN_DEVICES=""
+	MWAN_WAN_IDX=0 MWAN_CLIENTS=0 MWAN_CIDRS=0
 	config_foreach _write_wan_entry interface
 	config_foreach _write_policy_rule rule
 	[ "$MWAN_POLICY_ERROR" = 0 ] || return 1
@@ -282,6 +309,12 @@ _mwan_attachment() {
 }
 
 start_service() {
+	if [ "$MWAN_RELOADING" = 1 ]; then
+		[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
+	else
+		_mwan_private_dir || return 1
+		rm -f "$MWAN_SUSPEND_FILE" || return 1
+	fi
 	config_load campusmwan || return 1
 	local enabled iface
 	config_get_bool enabled main enabled 0
@@ -326,6 +359,8 @@ service_stopped() {
 }
 
 reload_service() {
+	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
+	local MWAN_RELOADING=1
 	config_load campusmwan || return 1
 	local enabled iface prev_iface
 	config_get_bool enabled main enabled 0
@@ -340,12 +375,14 @@ reload_service() {
 		start
 		return $?
 	fi
+	# Validate before a restart could tear down the last accepted generation.
+	mwan_generate_policy || return 1
+	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
 	prev_iface="$(cat "${MWAN_DIR}/active_iface" 2>/dev/null || true)"
 	if [ "$prev_iface" != "$(_mwan_attachment "$iface")" ]; then
 		restart
 		return $?
 	fi
-	mwan_generate_policy || return 1
 	procd_send_signal campusmwan mwan HUP || restart
 }
 
