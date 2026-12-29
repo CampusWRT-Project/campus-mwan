@@ -1,10 +1,13 @@
 mod config;
 mod ebpf_loader;
+mod explain;
 mod prober;
+mod receipt;
 mod route_sync;
 mod stats_export;
 
-use std::path::PathBuf;
+mod cli;
+use cli::parse_args;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -13,7 +16,7 @@ use std::time::{Duration, Instant};
 use config::{load_config_file, mode_name};
 use ebpf_loader::MwanEbpfEngine;
 use prober::{HealthUpdate, LinkState, ProberManager};
-use route_sync::{RouteManager, RouteSyncResult};
+use route_sync::{RouteLock, RouteManager, RouteSyncResult};
 use stats_export::{StatsExporter, WanRuntimeState};
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -40,70 +43,6 @@ fn install_signal_handlers() -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-struct CliArgs {
-    ebpf_path: PathBuf,
-    iface: String,
-    config_path: PathBuf,
-    stats_file: PathBuf,
-    stats_interval_ms: u64,
-    no_route_sync: bool,
-}
-
-fn parse_args() -> CliArgs {
-    let mut args = CliArgs {
-        ebpf_path: PathBuf::from("/usr/lib/campus-mwan/mwan-ebpf"),
-        iface: "br-lan".to_string(),
-        config_path: PathBuf::from("/tmp/campus-mwan/policy.conf"),
-        stats_file: PathBuf::from("/tmp/campus-mwan/mwan_stats.json"),
-        stats_interval_ms: 1000,
-        no_route_sync: false,
-    };
-
-    let argv: Vec<String> = std::env::args().collect();
-    let mut i = 1;
-    while i < argv.len() {
-        match argv[i].as_str() {
-            "--ebpf" if i + 1 < argv.len() => {
-                args.ebpf_path = PathBuf::from(&argv[i + 1]);
-                i += 2;
-            }
-            "--iface" if i + 1 < argv.len() => {
-                args.iface = argv[i + 1].clone();
-                i += 2;
-            }
-            "--config" | "--policy" if i + 1 < argv.len() => {
-                args.config_path = PathBuf::from(&argv[i + 1]);
-                i += 2;
-            }
-            "--stats-file" if i + 1 < argv.len() => {
-                args.stats_file = PathBuf::from(&argv[i + 1]);
-                i += 2;
-            }
-            "--stats-interval-ms" if i + 1 < argv.len() => {
-                args.stats_interval_ms = argv[i + 1]
-                    .parse::<u64>()
-                    .unwrap_or(1000)
-                    .clamp(200, 60_000);
-                i += 2;
-            }
-            "--no-route-sync" => {
-                args.no_route_sync = true;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                eprintln!(
-                    "Usage: mwan-core [--ebpf PATH] [--iface br-lan] [--config PATH] [--stats-file PATH] [--stats-interval-ms MS] [--no-route-sync]"
-                );
-                process::exit(0);
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    args
 }
 
 fn initial_state(
@@ -160,9 +99,18 @@ struct ReloadState {
     backoff_s: u64,
     request_error: Option<String>,
     repair: Option<String>,
+    retirements: route_sync::Retirements,
+    active_id: String,
+    health_seq: u32,
 }
 
 impl ReloadState {
+    fn health_event(&mut self, failed: Option<&config::WanConfig>) {
+        self.health_seq = self.health_seq.saturating_add(1);
+        if let Some(w) = failed {
+            self.retirements.falling(w, &self.active_id);
+        }
+    }
     fn request(&mut self, now: Duration) {
         self.backoff_s = 0;
         self.retry_at = Some(now);
@@ -225,35 +173,47 @@ fn route_error(result: RouteSyncResult) -> Option<String> {
 }
 
 fn sync_local(
+    lock: &RouteLock,
     routes: &mut RouteManager,
     cfg: &config::LoadedConfig,
     runtime: &[WanRuntimeState],
 ) -> bool {
     let states: Vec<_> = runtime.iter().map(|r| r.state).collect();
-    routes.sync_local_out_rule(cfg, &states)
+    routes.sync_local_out_rule(lock, cfg, &states)
 }
 
 fn stage_reload(
     active: (&ProberManager, &config::LoadedConfig, &[WanRuntimeState]),
-    next: &config::LoadedConfig,
-    routes: &mut RouteManager,
+    next: &mut config::LoadedConfig,
+    (lock, routes): (&RouteLock, &mut RouteManager),
     engine: &mut MwanEbpfEngine,
     tx: &mpsc::SyncSender<()>,
     now: Duration,
-    reload: &ReloadState,
+    op: &mut receipt::Operations,
 ) -> Result<(ProberManager, Vec<WanRuntimeState>), String> {
     let (prober, cfg, runtime) = active;
-    let result = routes.sync_routes(next);
-    let preflight = matches!(result, RouteSyncResult::SnapshotFailed(_));
+    if next.manage_routes != cfg.manage_routes || !next.manage_routes {
+        return Err("route owner handover unsupported".into());
+    }
+    // A candidate can omit a conflicting old selector. Validate both plans
+    // before retiring any path, even when its slot disappears on reload.
+    routes.check_active(lock, cfg)?;
+    let result = routes.sync_routes(lock, next);
+    let preflight = matches!(
+        result,
+        RouteSyncResult::SnapshotFailed(_) | RouteSyncResult::Conflict(_)
+    );
     if let Some(error) = route_error(result) {
         if preflight {
             return Err(error);
         }
-        return Err(restore_routes(routes, cfg, runtime, error));
+        return Err(restore_routes(lock, routes, cfg, runtime, error));
     }
+    routes.resolve(next, &cfg.wans, op.generation);
     let (workers, states) = prepare_probes((prober, &cfg.wans, runtime), routes, next, tx, now);
-    if !sync_local(routes, next, &states) {
+    if !sync_local(lock, routes, next, &states) {
         return Err(restore_routes(
+            lock,
             routes,
             cfg,
             runtime,
@@ -262,9 +222,13 @@ fn stage_reload(
     }
     let snap = health_snapshot(&states);
     let previous = health_snapshot(runtime);
-    if reload.needs_repair() || cfg != next || snap != previous {
-        if let Err(e) = engine.apply_config(next, &snap) {
-            let mut error = restore_routes(routes, cfg, runtime, format!("BPF apply failed: {e}"));
+    {
+        if let Err(e) = engine
+            .apply_config(next, &snap)
+            .and_then(|()| confirm(lock, routes, engine, next, &states, op))
+        {
+            let mut error =
+                restore_routes(lock, routes, cfg, runtime, format!("BPF apply failed: {e}"));
             if let Err(err) = engine.apply_config(cfg, &previous) {
                 error.push_str(&format!(", BPF rollback failed: {err}"));
             }
@@ -275,47 +239,95 @@ fn stage_reload(
 }
 
 fn restore_routes(
+    lock: &RouteLock,
     routes: &mut RouteManager,
     cfg: &config::LoadedConfig,
     runtime: &[WanRuntimeState],
     mut error: String,
 ) -> String {
-    if let Some(reason) = route_error(routes.sync_routes(cfg)) {
+    if let Some(reason) = route_error(routes.sync_routes(lock, cfg)) {
         error.push_str(&format!(", route rollback failed: {reason}"));
-    } else if !sync_local(routes, cfg, runtime) {
+    } else if !sync_local(lock, routes, cfg, runtime) {
         error.push_str(", local output rollback failed");
     }
     error
 }
 
+fn confirm(
+    lock: &RouteLock,
+    routes: &RouteManager,
+    engine: &MwanEbpfEngine,
+    cfg: &config::LoadedConfig,
+    runtime: &[WanRuntimeState],
+    op: &mut receipt::Operations,
+) -> Result<(), String> {
+    let states = runtime.iter().map(|rt| rt.state).collect::<Vec<_>>();
+    routes.verify(lock, cfg, &states)?;
+    engine.verify(cfg)?;
+    op.finish(&receipt::plan(cfg, engine.iface(), routes.local_table()))
+}
+
+fn startup_error(error: impl std::fmt::Display) -> ! {
+    eprintln!("campus-mwan: {error}");
+    process::exit(1)
+}
+
 fn main() {
     let cli = parse_args();
+    let Some(dir) = cli.stats_file.parent() else {
+        process::exit(2)
+    };
+    if let Some(request) = &cli.ack {
+        process::exit(i32::from(
+            !receipt::acknowledged(dir, request).unwrap_or(false),
+        ))
+    }
+    if let Some(query) = &cli.explain {
+        if let Err(e) = explain::client(dir, query) {
+            eprintln!("campus-mwan: {e}");
+            process::exit(1)
+        }
+        return;
+    }
     if let Err(e) = install_signal_handlers() {
-        eprintln!("campus-mwan: signal registration failed: {e}");
-        process::exit(1);
+        startup_error(format_args!("signal registration failed: {e}"));
     }
 
-    let mut cfg = match load_config_file(&cli.config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("campus-mwan: {e}");
-            process::exit(1);
-        }
-    };
+    let mut cfg = load_config_file(&cli.config_path).unwrap_or_else(|e| startup_error(e));
     if cli.no_route_sync {
         cfg.manage_routes = false;
     }
 
-    let mut route_mgr = RouteManager::new();
-    let startup = route_mgr.sync_routes(&cfg);
-    if let RouteSyncResult::SnapshotFailed(reason) = startup {
-        eprintln!("campus-mwan: route preflight failed: {reason}");
-        process::exit(1);
+    if !config::is_safe_iface_name(&cli.iface) || cfg.wans.is_empty() {
+        startup_error("invalid interface or empty plan")
     }
-    let mut reload = ReloadState {
-        repair: route_error(startup),
-        ..Default::default()
-    };
+    if cli.check {
+        let boot = receipt::boot().unwrap_or_else(|e| startup_error(format_args!("boot ID: {e}")));
+        config::check_budget(&cfg, &boot).unwrap_or_else(|code| startup_error(code));
+        println!(
+            "IPv4 only. Non-initial fragments lack ports. {} WANs, {} clients, {} prefixes.",
+            cfg.wans.len(),
+            cfg.client_rules.len(),
+            cfg.lpm_rules.len()
+        );
+        return;
+    }
+    let mut op = receipt::Operations::new(dir)
+        .unwrap_or_else(|e| startup_error(format_args!("operation directory: {e}")));
+    op.begin(cfg.request.as_deref())
+        .unwrap_or_else(|e| startup_error(format_args!("receipt: {e}")));
+    let lock = RouteLock::admit(&cfg, &mut op).unwrap_or_else(|code| startup_error(code));
+    let listener =
+        explain::listen(dir).unwrap_or_else(|e| startup_error(format_args!("explain socket: {e}")));
+    let mut route_mgr = RouteManager::new();
+    let startup = route_mgr.sync_routes(&lock, &cfg);
+    if let Some(reason) = route_error(startup) {
+        op.fail("rejected", "route_preflight");
+        route_mgr.cleanup(&lock);
+        startup_error(format_args!("route preflight failed: {reason}"));
+    }
+    route_mgr.resolve(&mut cfg, &[], op.generation);
+    let mut reload = ReloadState::default();
     let epoch = Instant::now();
     let (tx, rx) = mpsc::sync_channel(1);
     let (mut prober, mut runtime) = prepare_probes(
@@ -332,7 +344,8 @@ fn main() {
             Ok(eng) => eng,
             Err(e) => {
                 eprintln!("campus-mwan: {e}");
-                route_mgr.cleanup();
+                op.fail("failed", "attach_failed");
+                route_mgr.cleanup(&lock);
                 process::exit(1);
             }
         };
@@ -344,9 +357,17 @@ fn main() {
         mode_name(cfg.global.default_mode)
     );
 
-    if !sync_local(&mut route_mgr, &cfg, &runtime) {
+    if !sync_local(&lock, &mut route_mgr, &cfg, &runtime) {
         reload.degraded("local output rule failed".into());
     }
+    if !cfg.manage_routes {
+        op.fail("saved_unverified", "external_routing");
+    } else if let Err(e) = confirm(&lock, &route_mgr, &engine, &cfg, &runtime, &mut op) {
+        reload.degraded(e);
+    }
+    route_mgr.commit_offloads(&lock, &cfg, runtime.iter().map(|r| r.state.is_up()));
+    drop(lock);
+    reload.active_id = op.active_id().to_owned();
     let mut exporter = StatsExporter::new();
 
     let stats_interval = Duration::from_millis(cli.stats_interval_ms);
@@ -354,8 +375,20 @@ fn main() {
     let route_refresh_interval = Duration::from_secs(15);
     let mut last_stats_write = Instant::now() - stats_interval;
     let mut last_route_sync = Instant::now();
+    let mut health_pending = false;
+    let mut resume_at = Instant::now();
     while !STOP_FLAG.load(Ordering::Relaxed) {
         let mut force_stats = false;
+        let verified = op.active().is_some() && !reload.needs_repair() && !op.pending;
+        if let Err(e) = explain::serve(
+            &listener,
+            &cfg,
+            &runtime,
+            engine.schedule(),
+            op.revision().filter(|_| verified),
+        ) {
+            eprintln!("campus-mwan: explain: {e}")
+        }
         if RELOAD_FLAG.swap(false, Ordering::Relaxed) {
             reload.request(epoch.elapsed());
         }
@@ -363,61 +396,97 @@ fn main() {
             // Reopen the atomic policy path on every attempt. Never replay a
             // cached candidate after a newer HUP or an invalid replacement.
             force_stats = true;
-            match std::fs::read_to_string(&cli.config_path) {
-                Err(e) => reload.retry(format!("cannot read policy: {e}"), epoch.elapsed()),
-                Ok(text) => match config::parse_config_str(&text) {
-                    Err(e) => {
-                        eprintln!("campus-mwan: reload rejected, retaining previous policy: {e}");
-                        reload.reject(e);
+            match load_config_file(&cli.config_path) {
+                Err(e) if e.starts_with("failed to read") => reload.retry(e, epoch.elapsed()),
+                Err(e) => {
+                    eprintln!("campus-mwan: reload rejected, retaining previous policy: {e}");
+                    if op.begin(None).is_ok() {
+                        op.fail("rejected", "invalid_policy")
                     }
-                    Ok(mut next) => {
-                        next.manage_routes &= !cli.no_route_sync;
-                        let prev_wan_ips = route_mgr.snapshot_wan_ips();
-                        match stage_reload(
-                            (&prober, &cfg, &runtime),
-                            &next,
-                            &mut route_mgr,
-                            &mut engine,
-                            &tx,
-                            epoch.elapsed(),
-                            &reload,
-                        ) {
-                            Err(error) => {
-                                reload.degraded("policy synchronization incomplete".into());
-                                reload.retry(error, epoch.elapsed());
-                                // Withdraw unhealthy slots immediately if rollback
-                                // also encountered a conflict in the active policy.
-                                if cfg.manage_routes && route_mgr.has_unresolved_gateway(&cfg.wans)
-                                {
-                                    last_route_sync = Instant::now() - route_fast_interval;
-                                }
+                    reload.reject(e);
+                }
+                Ok(mut next) => {
+                    next.manage_routes &= !cli.no_route_sync;
+                    if reload.backoff_s == 0
+                        || !op.same_request(next.request.as_deref())
+                        || op.revision() == Some(op.generation)
+                    {
+                        if let Err(e) = op.begin(next.request.as_deref()) {
+                            reload.reject(e.to_string());
+                            continue;
+                        }
+                    }
+                    let lock = match RouteLock::admit(&next, &mut op) {
+                        Ok(lock) => lock,
+                        Err(code @ ("lock_busy" | "lock_error")) => {
+                            reload.retry(code.into(), epoch.elapsed());
+                            resume_at = Instant::now() + Duration::from_secs(1);
+                            continue;
+                        }
+                        Err(code) => {
+                            eprintln!("campus-mwan: reload rejected: {code}");
+                            reload.reject(code.into());
+                            continue;
+                        }
+                    };
+                    match stage_reload(
+                        (&prober, &cfg, &runtime),
+                        &mut next,
+                        (&lock, &mut route_mgr),
+                        &mut engine,
+                        &tx,
+                        epoch.elapsed(),
+                        &mut op,
+                    ) {
+                        Err(error) => {
+                            op.fail(
+                                if error.contains("rollback failed") {
+                                    "repair_required"
+                                } else {
+                                    "failed"
+                                },
+                                "readback_failed",
+                            );
+                            reload.degraded("policy synchronization incomplete".into());
+                            reload.retry(error, epoch.elapsed());
+                            // Withdraw unhealthy slots immediately if rollback
+                            // also encountered a conflict in the active policy.
+                            if cfg.manage_routes && route_mgr.has_unresolved_gateway(&cfg.wans) {
+                                last_route_sync = Instant::now() - route_fast_interval;
                             }
-                            Ok((workers, states)) => {
-                                let evicted =
-                                    collect_reload_evictions(&cfg, &runtime, &next, &states);
-                                prober = workers;
-                                runtime = states;
-                                cfg = next;
-                                reload = ReloadState::default();
-                                last_route_sync = Instant::now();
-                                for dev in evicted {
-                                    route_mgr.evict_offloaded_flows_for_wan(
-                                        &dev,
-                                        prev_wan_ips.get(&dev).copied(),
-                                        cfg.flush_ct_on_fail,
-                                    );
-                                }
-                                eprintln!(
+                        }
+                        Ok((workers, states)) => {
+                            route_mgr.commit_offloads(
+                                &lock,
+                                &next,
+                                states.iter().map(|r| r.state.is_up()),
+                            );
+                            drop(lock);
+                            prober = workers;
+                            runtime = states;
+                            let active_id = op.active_id().to_owned();
+                            let mut retirements = std::mem::take(&mut reload.retirements);
+                            if let Ok(now) = receipt::now() {
+                                retirements.removed(&cfg, &next, &active_id, now)
+                            }
+                            cfg = next;
+                            reload = ReloadState {
+                                active_id,
+                                retirements,
+                                health_seq: reload.health_seq,
+                                ..Default::default()
+                            };
+                            last_route_sync = Instant::now();
+                            eprintln!(
                                     "campus-mwan: hot-reloaded policy ({} WANs, mode={}, lpm={}, clients={})",
                                     cfg.wans.len(),
                                     mode_name(cfg.global.default_mode),
                                     cfg.lpm_rules.len(),
                                     cfg.client_rules.len()
                                 );
-                            }
                         }
                     }
-                },
+                }
             }
         }
         let wait_ms = stats_interval
@@ -425,7 +494,46 @@ fn main() {
             .min(Duration::from_millis(100));
 
         prober.retry(&cfg.wans, &tx, epoch.elapsed());
-        if rx.recv_timeout(wait_ms).is_ok() {
+        health_pending |= rx.recv_timeout(wait_ms).is_ok();
+        let cur_route_interval =
+            if reload.needs_repair() || route_mgr.has_unresolved_gateway(&cfg.wans) {
+                route_fast_interval
+            } else {
+                route_refresh_interval
+            };
+        let refresh_due = (cfg.manage_routes || reload.needs_repair())
+            && last_route_sync.elapsed() >= cur_route_interval;
+        let retirement = receipt::now().ok().filter(|&now| {
+            op.active().is_some()
+                && !op.pending
+                && !reload.needs_repair()
+                && reload.retirements.due(&cfg, &reload.active_id, now)
+        });
+        // Wait outside the shared locks. Leave probe samples queued on contention.
+        let cycle = (Instant::now() >= resume_at
+            && (refresh_due || health_pending || retirement.is_some()))
+        .then(|| {
+            let lock = RouteLock::acquire(&cfg, &mut op)?;
+            if health_pending || retirement.is_some() {
+                route_mgr.check_active(&lock, &cfg)?;
+            }
+            Ok::<_, &'static str>(lock)
+        });
+        if let Some(Err(code)) = cycle {
+            op.defer_refresh(code);
+            reload.degraded(code.into());
+            resume_at = Instant::now() + Duration::from_secs(1);
+            last_route_sync = Instant::now() - route_fast_interval;
+            force_stats = true;
+        }
+        if let Some(Ok(lock)) = cycle {
+            if let Some(now) = retirement {
+                reload
+                    .retirements
+                    .retry(&lock, &cfg, &reload.active_id, now);
+            }
+            health_pending = false;
+            let mut health_changed = false;
             for upd in prober.drain() {
                 apply_health_update(
                     &mut engine,
@@ -433,71 +541,87 @@ fn main() {
                     &cfg,
                     &mut runtime,
                     upd,
-                    &mut force_stats,
+                    &mut health_changed,
                     &mut reload,
                 );
             }
-        }
-
-        let cur_route_interval =
-            if reload.needs_repair() || route_mgr.has_unresolved_gateway(&cfg.wans) {
-                route_fast_interval
-            } else {
-                route_refresh_interval
-            };
-        let mut refreshed = false;
-        if (cfg.manage_routes || reload.needs_repair())
-            && last_route_sync.elapsed() >= cur_route_interval
-        {
-            let result = route_mgr.sync_routes(&cfg);
-            let preflight = matches!(result, RouteSyncResult::SnapshotFailed(_));
-            let error = route_error(result);
-            let repairing = reload.needs_repair();
-            if let Some(reason) = error {
-                reload.degraded(reason);
-                force_stats = true;
-            } else if repairing {
-                // A failed schedule write or rollback invalidates the cache
-                // shortcut. Republish and verify even an unchanged policy.
-                reload.finish_repair(engine.apply_config(&cfg, &health_snapshot(&runtime)));
-                force_stats = true;
-            }
-            if !preflight {
-                refreshed = true;
-                for w in &cfg.wans {
-                    if !prober::needs_probe(w) || (cfg.manage_routes && !route_mgr.has_route(w)) {
-                        let link_up = initial_state(&route_mgr, &cfg, w);
-                        if unprobed_wan_changed(
-                            runtime.get(w.slot as usize).map(|r| r.state),
-                            link_up,
-                        ) {
-                            apply_health_update(
-                                &mut engine,
-                                &mut route_mgr,
-                                &cfg,
-                                &mut runtime,
-                                HealthUpdate {
-                                    slot: w.slot,
-                                    state: link_up,
-                                    rtt_us: 0,
-                                    loss_pct: if link_up.is_up() { 0.0 } else { 100.0 },
-                                },
-                                &mut force_stats,
-                                &mut reload,
-                            );
+            force_stats |= health_changed;
+            let mut refreshed = false;
+            if refresh_due {
+                let result = route_mgr.sync_routes(&lock, &cfg);
+                let preflight = matches!(
+                    result,
+                    RouteSyncResult::SnapshotFailed(_) | RouteSyncResult::Conflict(_)
+                );
+                let error = route_error(result);
+                let repairing = reload.needs_repair();
+                if let Some(reason) = error {
+                    reload.degraded(reason);
+                    force_stats = true;
+                } else if repairing {
+                    // A failed schedule write or rollback invalidates the cache
+                    // shortcut. Republish and verify even an unchanged policy.
+                    reload.finish_repair(engine.apply_config(&cfg, &health_snapshot(&runtime)));
+                    force_stats = true;
+                }
+                if !preflight {
+                    refreshed = true;
+                    for w in &cfg.wans {
+                        if !prober::needs_probe(w) || (cfg.manage_routes && !route_mgr.has_route(w))
+                        {
+                            let link_up = initial_state(&route_mgr, &cfg, w);
+                            if unprobed_wan_changed(
+                                runtime.get(w.slot as usize).map(|r| r.state),
+                                link_up,
+                            ) {
+                                apply_health_update(
+                                    &mut engine,
+                                    &mut route_mgr,
+                                    &cfg,
+                                    &mut runtime,
+                                    HealthUpdate {
+                                        link: "unknown",
+                                        service: "unmeasured",
+                                        cancelled: 0,
+                                        slot: w.slot,
+                                        state: link_up,
+                                        rtt_us: 0,
+                                        loss_pct: if link_up.is_up() { 0.0 } else { 100.0 },
+                                    },
+                                    &mut force_stats,
+                                    &mut reload,
+                                );
+                            }
                         }
                     }
                 }
+                last_route_sync = Instant::now();
             }
-            last_route_sync = Instant::now();
-        }
-        if (force_stats || refreshed) && !sync_local(&mut route_mgr, &cfg, &runtime) {
-            if !reload.needs_repair() {
-                reload.degraded("local output rule failed".into());
+            if (health_changed || refreshed) && !sync_local(&lock, &mut route_mgr, &cfg, &runtime) {
+                if !reload.needs_repair() {
+                    reload.degraded("local output rule failed".into());
+                }
+                force_stats = true;
             }
-            force_stats = true;
-        }
 
+            if (health_changed || refreshed) && !reload.needs_repair() {
+                route_mgr.commit_offloads(&lock, &cfg, runtime.iter().map(|r| r.state.is_up()));
+            }
+            if refreshed && cfg.manage_routes && reload.request_error.is_none() {
+                let mut next = cfg.clone();
+                route_mgr.resolve(&mut next, &cfg.wans, op.generation);
+                if next != cfg {
+                    reload.request(epoch.elapsed());
+                    reload.degraded("path identity changed".into());
+                } else if op.pending && !reload.needs_repair() {
+                    if let Err(e) = confirm(&lock, &route_mgr, &engine, &cfg, &runtime, &mut op) {
+                        reload.degraded(e)
+                    } else {
+                        reload.active_id = op.active_id().to_owned();
+                    }
+                }
+            }
+        }
         if force_stats || last_stats_write.elapsed() >= stats_interval {
             if !reload.needs_repair() {
                 if let Err(e) = engine.verify_schedule() {
@@ -505,17 +629,18 @@ fn main() {
                 }
             }
             let (g_stats, w_stats) = engine.read_stats(cfg.wans.len());
-            let gateways: Vec<_> = cfg
-                .wans
-                .iter()
-                .map(|w| route_mgr.resolved_gateway(w).or(w.gateway))
-                .collect();
             if let Err(e) = exporter.write_atomic(
                 &cli.stats_file,
                 (engine.iface(), reload.reason()),
                 &cfg,
                 &runtime,
-                &gateways,
+                stats_export::Observation {
+                    op: &op,
+                    routes: &route_mgr,
+                    retirement: &reload.retirements,
+                    health_seq: reload.health_seq,
+                    interval: cli.stats_interval_ms,
+                },
                 (g_stats, &w_stats),
             ) {
                 eprintln!("campus-mwan: {e}");
@@ -527,8 +652,21 @@ fn main() {
     eprintln!("campus-mwan: shutting down cleanly...");
     // Run route/ECM cleanup and detach eBPF BEFORE waiting on prober threads so procd's
     // SIGTERM grace window never kills mwan-core with stale ip rules left behind.
-    route_mgr.cleanup();
-    drop(engine);
+    match RouteLock::acquire(&cfg, &mut op).and_then(|lock| {
+        route_mgr.check_active(&lock, &cfg)?;
+        Ok(lock)
+    }) {
+        Ok(lock) => {
+            op.fail("saved_unverified", "stopped");
+            route_mgr.cleanup(&lock);
+            drop(engine);
+        }
+        Err(code) => {
+            op.fail("failed", code);
+            eprintln!("campus-mwan: cleanup skipped: {code}");
+            process::exit(1);
+        }
+    }
     if let Err(e) = stats_export::remove_if_present(&cli.stats_file) {
         eprintln!(
             "campus-mwan: remove {} failed: {e}",
@@ -573,6 +711,10 @@ fn apply_health_update(
             rt.probe_failed = false;
             *force_stats = true;
         }
+        reload.health_event(cfg.wans.get(idx).filter(|_| was_up && !state.is_up()));
+        rt.link = upd.link;
+        rt.service = upd.service;
+        rt.cancelled = upd.cancelled;
         rt.state = state;
         rt.rtt_us = upd.rtt_us;
         rt.loss_pct = upd.loss_pct;
@@ -588,47 +730,9 @@ fn apply_health_update(
                     upd.rtt_us as f64 / 1000.0,
                     upd.loss_pct
                 );
-                if was_up {
-                    // Always evict NSS/ECM hardware flows and (when flowtable offload is active
-                    // or flush_ct_on_fail is enabled) targeted conntrack entries bound to the
-                    // failed WAN so traffic reroutes immediately instead of black-holing.
-                    route_mgr.evict_offloaded_flows_for_wan(
-                        &w.dev,
-                        route_mgr.cached_wan_ip(&w.dev),
-                        cfg.flush_ct_on_fail,
-                    );
-                }
             }
         }
     }
-}
-
-fn collect_reload_evictions(
-    old_cfg: &config::LoadedConfig,
-    old_runtime: &[WanRuntimeState],
-    new_cfg: &config::LoadedConfig,
-    new_runtime: &[WanRuntimeState],
-) -> Vec<String> {
-    let mut evicted = Vec::new();
-    let disable_routes = old_cfg.manage_routes && !new_cfg.manage_routes;
-    for (idx, old_wan) in old_cfg.wans.iter().enumerate() {
-        let was_up = old_runtime.get(idx).is_some_and(|r| r.state.is_up());
-        if !was_up {
-            continue;
-        }
-        let still_active = !disable_routes
-            && new_cfg.wans.iter().enumerate().any(|(new_idx, new_wan)| {
-                new_wan.enabled
-                    && new_wan.slot == old_wan.slot
-                    && new_wan.dev == old_wan.dev
-                    && new_wan.table_id == old_wan.table_id
-                    && new_runtime.get(new_idx).is_some_and(|r| r.state.is_up())
-            });
-        if !still_active && !evicted.contains(&old_wan.dev) {
-            evicted.push(old_wan.dev.clone());
-        }
-    }
-    evicted
 }
 
 #[inline]
@@ -684,72 +788,5 @@ mod tests {
             LinkState::Down
         ));
         assert!(!unprobed_wan_changed(None, LinkState::Up));
-    }
-
-    #[test]
-    fn reload_evictions_cover_removed_disabled_switched_down_and_route_disable() {
-        let two_wans = concat!(
-            "wan w1 eth1 1 10 1000 none - 2000 1000 3 2 192.0.2.1\n",
-            "wan w2 eth2 1 20 1001 none - 2000 1000 3 2 192.0.2.2\n"
-        );
-        let old_cfg = config::parse_config_str(two_wans).unwrap();
-        let old_up = vec![
-            WanRuntimeState::new(LinkState::Up),
-            WanRuntimeState::new(LinkState::Up),
-        ];
-
-        // Steady UP WANs are never evicted.
-        assert!(collect_reload_evictions(&old_cfg, &old_up, &old_cfg, &old_up).is_empty());
-
-        // Already-DOWN WANs are skipped.
-        let old_mixed = vec![
-            WanRuntimeState::new(LinkState::Up),
-            WanRuntimeState::new(LinkState::Down),
-        ];
-        let only_w1 =
-            config::parse_config_str("wan w1 eth1 1 10 1000 none - 2000 1000 3 2 192.0.2.1")
-                .unwrap();
-        let one_up = vec![WanRuntimeState::new(LinkState::Up)];
-        assert!(collect_reload_evictions(&old_cfg, &old_mixed, &only_w1, &one_up).is_empty());
-
-        // Removed WAN is evicted.
-        assert_eq!(
-            collect_reload_evictions(&old_cfg, &old_up, &only_w1, &one_up),
-            vec!["eth2".to_string()]
-        );
-
-        // Disabled WAN is evicted.
-        let mut disabled_w2 = old_cfg.clone();
-        disabled_w2.wans[1].enabled = false;
-        assert_eq!(
-            collect_reload_evictions(&old_cfg, &old_up, &disabled_w2, &old_up),
-            vec!["eth2".to_string()]
-        );
-
-        // Device switch evicts old dev.
-        let mut switched_w2 = old_cfg.clone();
-        switched_w2.wans[1].dev = "eth3".to_string();
-        assert_eq!(
-            collect_reload_evictions(&old_cfg, &old_up, &switched_w2, &old_up),
-            vec!["eth2".to_string()]
-        );
-
-        // UP -> DOWN transition on reload evicts that WAN.
-        let new_mixed = vec![
-            WanRuntimeState::new(LinkState::Up),
-            WanRuntimeState::new(LinkState::Down),
-        ];
-        assert_eq!(
-            collect_reload_evictions(&old_cfg, &old_up, &old_cfg, &new_mixed),
-            vec!["eth2".to_string()]
-        );
-
-        // manage_routes true -> false evicts all previously UP WANs.
-        let mut no_routes = old_cfg.clone();
-        no_routes.manage_routes = false;
-        assert_eq!(
-            collect_reload_evictions(&old_cfg, &old_up, &no_routes, &old_up),
-            vec!["eth1".to_string(), "eth2".to_string()]
-        );
     }
 }

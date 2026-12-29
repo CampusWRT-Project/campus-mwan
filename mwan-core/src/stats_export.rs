@@ -1,8 +1,11 @@
+use crate::receipt::{self, Operations};
+use crate::route_sync::{Retirements, RouteManager};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt as _;
+
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +21,9 @@ pub struct WanRuntimeState {
     pub loss_pct: f64,
     pub last_change: Instant,
     pub probe_failed: bool,
+    pub link: &'static str,
+    pub service: &'static str,
+    pub cancelled: usize,
 }
 
 impl WanRuntimeState {
@@ -28,6 +34,9 @@ impl WanRuntimeState {
             loss_pct: 0.0,
             last_change: Instant::now(),
             probe_failed: false,
+            link: "unmeasured",
+            service: "unmeasured",
+            cancelled: 0,
         }
     }
 }
@@ -40,6 +49,7 @@ struct Rate {
 impl Rate {
     fn sample(&mut self, value: Option<u64>, now: Duration) -> u64 {
         let Some(current) = value else {
+            self.baseline = None;
             return 0;
         };
         let (previous, at) = *self.baseline.get_or_insert((current, now));
@@ -114,7 +124,18 @@ fn effective_paths(
     paths.values().map(|known| known.len().max(1)).sum()
 }
 
+pub struct Observation<'a> {
+    pub op: &'a Operations,
+    pub routes: &'a RouteManager,
+    pub retirement: &'a Retirements,
+    pub health_seq: u32,
+    pub interval: u64,
+}
+
 pub struct StatsExporter {
+    seq: u32,
+    errors: u64,
+    previous: Option<(u32, u64)>,
     start: Instant,
     global: GlobalCounters,
     bytes: Rate,
@@ -128,6 +149,9 @@ impl StatsExporter {
     pub fn new() -> Self {
         Self {
             start: Instant::now(),
+            seq: 0,
+            errors: 0,
+            previous: None,
             global: GlobalCounters::default(),
             bytes: Rate::default(),
             packets: Rate::default(),
@@ -143,33 +167,108 @@ impl StatsExporter {
         (iface, reason): (&str, Option<String>),
         cfg: &LoadedConfig,
         runtime: &[WanRuntimeState],
-        gateways: &[Option<Ipv4Addr>],
+        obs: Observation<'_>,
         (global, wans): (Option<GlobalCounters>, &[Option<WanCounters>]),
     ) -> Result<(), String> {
-        self.degraded_reason = reason;
-        let json = self.render(iface, cfg, runtime, gateways, (global, wans));
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create stats directory {} failed: {e}", parent.display()))?;
+        let sample = receipt::now().map_err(|e| e.to_string())?;
+        let op = obs.op;
+        let seq = self.seq.checked_add(1).ok_or("sequence exhausted")?;
+        let gateways: Vec<_> = cfg
+            .wans
+            .iter()
+            .map(|w| obs.routes.resolved_gateway(w).or(w.gateway))
+            .collect();
+        self.degraded_reason = reason.map(|_| "policy_unverified".into());
+        let generation = op.revision().unwrap_or_default();
+        if self.previous.is_some_and(|(g, t)| {
+            g != generation
+                || !(obs.interval / 2..=obs.interval * 2).contains(&sample.saturating_sub(t))
+        }) {
+            self.devices.clear();
+            self.slots.clear();
+            self.bytes = Rate::default();
+            self.packets = Rate::default();
         }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        remove_if_present(&tmp)
-            .map_err(|e| format!("remove stale stats {} failed: {e}", tmp.display()))?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("open stats tmp {} failed: {e}", tmp.display()))?;
-        let result = f
-            .write_all(json.as_bytes())
-            .and_then(|_| fs::rename(&tmp, path));
-        if let Err(err) = result {
-            if let Err(e) = remove_if_present(&tmp) {
-                eprintln!("campus-mwan: remove {} failed: {e}", tmp.display());
+        self.previous = Some((generation, sample));
+        let raw = self.render(iface, cfg, runtime, &gateways, (global, wans));
+        let mut value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let verified = op.active().is_some()
+            && !op.pending
+            && self.degraded_reason.is_none()
+            && cfg.manage_routes;
+        let mut groups = BTreeMap::new();
+        let mut local = Value::Null;
+        let mut distinct = BTreeSet::new();
+        let mut complete = verified && !cfg.wans.is_empty();
+        for (i, w) in cfg.wans.iter().enumerate() {
+            let row = &mut value["wans"][i];
+            let rt = &runtime[i];
+            let route = obs.routes.has_route(w)
+                && w.ifindex.is_some()
+                && w.ifindex == crate::route_sync::ifindex(&w.dev);
+            let admitted = verified && route && rt.state.is_up();
+            let c = w.capacity.as_ref();
+            if let Some(c) = c {
+                groups.insert(
+                    &c.group,
+                    json!({"group_id":c.group,"dl_Bps":c.ceiling.0,"ul_Bps":c.ceiling.1}),
+                );
             }
-            return Err(format!("publish stats {} failed: {err}", path.display()));
+            complete &= c.is_some() && route && distinct.insert((w.ifindex, gateways[i]));
+            let source = obs.routes.source(w);
+            if verified && route && obs.routes.local_table() == Some(w.table_id) {
+                local = json!({"slot":w.slot,"table":w.table_id,"ifindex":w.ifindex,"source":source,"gateway":gateways[i],"path_epoch":w.path_epoch});
+            }
+            let info = json!({"line_id":w.name,"ifindex":w.ifindex,"path_epoch":w.path_epoch,"source":source,"route_ready":route,
+                "link":if route{rt.link}else{"no_route"},"service":if route{rt.service}else{"no_route"},"quality":"unscored","cancelled_alternates":rt.cancelled,
+                "accept_new":admitted,"retain_existing":admitted,"maturity":if admitted{"mature"}else{"unknown"},
+                "group_id":c.map(|c|&c.group),"dl_Bps":c.map(|c|c.down),"ul_Bps":c.map(|c|c.up),
+                "counter_id":w.ifindex.map(|i|format!("driver:{i}")),"layer":"driver"});
+            merge(row, info)?;
+            counters(row, &["pkts", "bytes", "sticky_hits", "failover_reroutes"]);
+            for (key, valid) in [("dev_rx_bytes", "rx_valid"), ("dev_tx_bytes", "tx_valid")] {
+                row["counters_u64"][key] = json!(row[key]
+                    .as_u64()
+                    .filter(|_| row[valid] == true)
+                    .map(|n| n.to_string()));
+            }
         }
+        counters(
+            &mut value["global"],
+            &[
+                "total_pkts",
+                "total_bytes",
+                "bypassed_local",
+                "client_hits",
+                "lpm_hits",
+                "sticky_hits",
+                "sticky_misses",
+                "failover_reroutes",
+                "no_wan_up",
+            ],
+        );
+        let published = receipt::now().map_err(|e| e.to_string())?;
+        let topology = verified
+            && cfg.wans.iter().all(|w| {
+                obs.routes.has_route(w)
+                    && w.ifindex.is_some()
+                    && w.ifindex == crate::route_sync::ifindex(&w.dev)
+            });
+        let active = op.revision();
+        let metadata = json!({"schema_version":2,"producer":"campus-mwan","role":"main","boot_id":op.boot,"instance_id":op.instance,"instance_start_ms":op.start,
+            "seq":seq,"monotonic_ms":sample,"published_ms":published,"interval_ms":obs.interval,"valid_for_ms":10000,
+            "operation_id":op.active().map(|(id,_)|id),"applied_generation":active,"owner_generation":active,"topology_generation":active,"degraded":!topology,
+            "reason":if topology{"ok"}else{"unverified"},"coverage_state":"partial","counter_source":"mixed",
+            "validity":{"links":topology,"topology":topology,"capacity":complete,"counters":false},
+            "counters_u64":{"export_errors":self.errors.to_string()},"omitted":0,"health_seq":obs.health_seq,"local_out":local,
+            "withdrawal":obs.retirement.results(),"groups":groups.into_values().collect::<Vec<_>>(),
+            "classifier_family":"ipv4","non_initial_fragment_ports":false});
+        merge(&mut value, metadata)?;
+        if let Err(e) = receipt::publish(path, &value, 65536) {
+            self.errors = self.errors.saturating_add(1);
+            return Err(format!("publish stats: {e}"));
+        }
+        self.seq = seq;
         Ok(())
     }
 
@@ -349,6 +448,23 @@ impl StatsExporter {
     }
 }
 
+fn merge(row: &mut Value, extra: Value) -> Result<(), String> {
+    let Value::Object(fields) = extra else {
+        return Err("invalid section".into());
+    };
+    row.as_object_mut().ok_or("invalid row")?.extend(fields);
+    Ok(())
+}
+
+fn counters(section: &mut Value, keys: &[&str]) {
+    for &key in keys {
+        section["counters_u64"][key] = json!(section[key]
+            .as_u64()
+            .filter(|_| section["stats_valid"] == true)
+            .map(|n| n.to_string()));
+    }
+}
+
 pub fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -387,7 +503,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_sample_preserves_baseline_and_elapsed_time() {
+    fn missing_sample_restarts_baseline() {
         let mut rate = Rate::default();
         let mut old = 0u64;
         let mut peak = 0;
@@ -407,7 +523,7 @@ mod tests {
             }
             old = bytes;
             let actual = rate.sample(sample, Duration::from_secs(second as u64));
-            assert_eq!(actual, [0, 0, 1000, 1000, 0][second]);
+            assert_eq!(actual, [0, 0, 0, 1000, 0][second]);
         }
         assert_eq!(peak, 1_002_000);
         println!("W3 gap peak: {peak} -> 1000 B/s");
@@ -523,15 +639,15 @@ mod tests {
     fn stats_publication_reports_an_unusable_parent() {
         // A regular file cannot be used as a directory. This fails before any write.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/stats.json");
-        let mut exporter = StatsExporter::new();
-        let result = exporter.write_atomic(
-            &path,
-            ("br-lan", None),
-            &LoadedConfig::default(),
-            &[],
-            &[],
-            (Some(GlobalCounters::default()), &[]),
-        );
-        assert!(result.unwrap_err().contains("create stats directory"));
+        assert!(receipt::publish(&path, &json!({}), 65536).is_err());
+    }
+    #[test]
+    fn decimal_u64_preserves_boundaries_and_null() {
+        let mut section = json!({"stats_valid":true,"bytes":u64::MAX});
+        counters(&mut section, &["bytes"]);
+        assert_eq!(section["counters_u64"]["bytes"], "18446744073709551615");
+        section["stats_valid"] = json!(false);
+        counters(&mut section, &["bytes"]);
+        assert!(section["counters_u64"]["bytes"].is_null());
     }
 }

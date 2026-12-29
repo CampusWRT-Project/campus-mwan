@@ -69,7 +69,7 @@ function validateStickyTimeout(sectionId, value) {
 
 function healthLabel(reason) {
 	return ({
-		absent: '未找到状态文件', corrupt: '状态文件损坏', stale: '状态数据已过期',
+		legacy: '旧版状态，无法验证当前策略', missing: '暂无状态数据', expired: '状态已过期', invalid: '状态验证失败', absent: '未找到状态文件', corrupt: '状态文件损坏', stale: '状态数据已过期',
 		clock_skew: '状态时间超前', disabled: '引擎已停用', empty: '尚未配置出口',
 		unhealthy: '当前无可用出口', degraded: '部分出口不可用', healthy: '链路健康'
 	})[reason] || '无法获取状态';
@@ -397,7 +397,7 @@ return view.extend({
 			if (d.degraded)
 				issues.push(d.degraded_reason || '策略同步异常，请检查服务日志');
 			if (Number.isInteger(effective) && effective < g.healthy_wans)
-				issues.push('部分 WAN 共享出口设备或使用别名，' + g.healthy_wans + ' 条健康线路仅对应 ' + effective + ' 个独立出口');
+				issues.push('部分 WAN 共享出口设备或使用别名，' + g.healthy_wans + ' 条健康线路仅对应 ' + effective + ' 个已识别路径（不代表独立带宽）');
 			warning.textContent = issues.join(' · ');
 			warning.style.display = issues.length ? '' : 'none';
 			const age = d.age_s == null ? '' : ' · 数据年龄 ' + d.age_s + ' 秒';
@@ -415,7 +415,7 @@ return view.extend({
 				wanGrid.textContent = status + age;
 				return;
 			}
-			modePill.textContent = '模式: ' + modeLabel(d.mode);
+			modePill.textContent = 'IPv4 · ' + modeLabel(d.mode) + ' · 非首片无端口信息';
 			curStickyMode = d.sticky_mode || 'dst';
 			const stickyOff = curStickyMode === 'none';
 			stickyPill.textContent = stickyOff ? '粘滞: 已关闭' :
@@ -481,6 +481,7 @@ return view.extend({
 						: (fmtRate(w.bps) + ' · ' + fmtNum(w.pps) + ' pps');
 					var metaItems = [
 						E('div', {}, 'RTT: ' + (Number(w.rtt_ms) || 0).toFixed(1) + ' ms'),
+						E('div', {}, '链路 ' + (w.link || '—') + ' · 服务 ' + (w.service || '—') + ' · 质量 ' + (w.quality || '—')),
 						E('div', {}, '丢包: ' + (Number(w.loss_pct) || 0).toFixed(1) + '% (' + (w.probe_mode || '-') + ')'),
 						E('div', {}, '权重/跃点: ' + w.weight + ' / ' + w.metric),
 						E('div', {}, '路由表/标记: T' + w.table_id + ' · ' + w.fwmark),
@@ -1218,7 +1219,8 @@ return view.extend({
 		o.validate = validateStickyTimeout;
 		o.default = '600';
 		o = s.option(form.Flag, 'manage_routes', _('自动维护每出口独立路由表与 ip rule fwmark')); o.default = '1'; o.rmempty = false;
-		o = s.option(form.Flag, 'flush_ct_on_fail', _('出口故障时定向清理该出口失效 conntrack')); o.default = '0'; o.rmempty = false;
+		o = s.option(form.DummyValue, '_ct_scope', _('连接跟踪清理'));
+		o.default = _('无法验证连接归属时禁用');
 		o = s.option(form.Flag, 'preserve_mark', _('尊重已有高 6 位 fwmark（外部工具已标记时不覆盖）')); o.default = '0'; o.rmempty = false;
 
 		s = m.section(form.GridSection, 'interface', _('WAN 出口接口与健康探测（最多 24 条）'));
@@ -1239,6 +1241,17 @@ return view.extend({
 		o.default = 'tcp';
 		o = s.option(form.Value, 'targets', _('探测目标（逗号分隔）')); o.default = '223.5.5.5:443,1.12.12.12:443';
 		o.validate = validateTargets;
+		o = s.option(form.Value, 'service_expect', _('HTTP 服务验证（仅观测，需两个不同的 IPv4 目标）'));
+		o.depends('probe_mode', 'http');
+		o.placeholder = '204 / 200:alive';
+		o.validate = function(section, value) {
+			return !value || /^(204|200:[A-Za-z0-9._-]{1,64})$/.test(value) || _('填写 204 或 200:短文本');
+		};
+		o = s.option(form.Value, 'group_id', _('共享带宽组（配置后需填写四个容量值）'));
+		[['dl_Bps', '线路下载'], ['ul_Bps', '线路上传'], ['group_dl_Bps', '组下载上限'], ['group_ul_Bps', '组上传上限']].forEach(function(pair) {
+			const rate = s.option(form.Value, pair[0], pair[1] + ' (B/s)');
+			rate.datatype = 'min(1)';
+		});
 		o = s.option(form.Value, 'timeout_ms', _('探测超时 (ms)'));
 		o.datatype = 'range(100,15000)';
 		o.default = '1000';
@@ -1246,7 +1259,7 @@ return view.extend({
 		o = s.option(form.Value, 'down_count', _('离线次数')); o.datatype = 'range(1,20)'; o.default = '3';
 		o = s.option(form.Value, 'up_count', _('恢复次数')); o.datatype = 'range(1,20)'; o.default = '2';
 
-		s = m.section(form.GridSection, 'rule', _('客户端 / 目标网段策略规则（LPM & Per-Client）'));
+		s = m.section(form.GridSection, 'rule', _('仅 IPv4 客户端 / 目标网段策略（非首片无端口信息）'));
 		bindPhysSection(s);
 		s.addremove = true;
 		s.anonymous = true;

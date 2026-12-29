@@ -1,3 +1,4 @@
+use super::offload::*;
 use super::*;
 
 fn policy() -> LoadedConfig {
@@ -112,18 +113,24 @@ fn foreign_table_and_protocol_collisions_are_read_only() {
         ("", "unreachable default table 1000 proto 99 metric 65535"),
     ] {
         let snap = Snapshot::parse(rules.to_owned(), routes, "");
-        let cfg = policy();
-        let result = manager.reconcile(&cfg, Ok(snap), &mut |args| {
-            assert!(!args.contains(&"1111"));
-            assert!(!args.contains(&"replace"));
-            if routes.starts_with("default") {
-                assert!(!args.starts_with(&["route", "add", "default"]));
-            }
-            if routes.starts_with("unreachable") {
-                assert!(!args.contains(&"fwmark"));
-            }
-            true
-        });
+        let mut cfg = policy();
+        cfg.client_rules.clear();
+        let result = manager.apply_snapshot(
+            &cfg,
+            snap,
+            &mut |args| {
+                assert!(!args.contains(&"1111"));
+                assert!(!args.contains(&"replace"));
+                if routes.starts_with("default") {
+                    assert!(!args.starts_with(&["route", "add", "default"]));
+                }
+                if routes.starts_with("unreachable") {
+                    assert!(!args.contains(&"fwmark"));
+                }
+                true
+            },
+            || panic!("preflight allowed setup"),
+        );
         assert!(matches!(result, RouteSyncResult::Conflict(_)));
         assert!(!manager.has_route(&cfg.wans[0]));
     }
@@ -144,10 +151,14 @@ fn offload_eviction_helpers_cover_flowtable_and_cached_ips() {
         "table inet campusguard {\n\tchain forward {}\n}\n"
     ));
 
-    assert!(!should_flush_conntrack(false, false));
-    assert!(should_flush_conntrack(true, false));
-    assert!(should_flush_conntrack(false, true));
-    assert!(should_flush_conntrack(true, true));
+    let mut cfg = policy();
+    assert!(!should_flush_conntrack(Some(&cfg), || false));
+    assert!(should_flush_conntrack(Some(&cfg), || true));
+    cfg.flush_ct_on_fail = true;
+    assert!(should_flush_conntrack(Some(&cfg), || false));
+    assert!(should_flush_conntrack(Some(&cfg), || true));
+    assert!(!should_flush_conntrack(None, || false));
+    assert!(should_flush_conntrack(None, || true));
 
     let ip1 = Ipv4Addr::new(10, 0, 0, 1);
     let ip2 = Ipv4Addr::new(10, 0, 0, 2);
@@ -160,4 +171,23 @@ fn offload_eviction_helpers_cover_flowtable_and_cached_ips() {
         "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n"
     ));
     assert!(!is_benign_conntrack_miss("Operation not permitted"));
+    assert!(!is_benign_conntrack_miss(
+        "10 flow entries have been deleted."
+    ));
+    assert!(!is_benign_conntrack_miss(
+        "0 flow entries: permission denied"
+    ));
+}
+
+#[test]
+fn lost_strict_path_can_retire_only_while_its_selectors_are_uncontested() {
+    let cfg = policy();
+    let journal = preflight::Journal::default();
+    let mut snap = Snapshot::default();
+    assert!(journal.validate(&cfg, &snap).is_err());
+    assert!(journal.validate_selectors(&cfg, &snap).is_ok());
+    snap.rules = "100: from all fwmark 0x4000000/0xfc000000 lookup 777".into();
+    assert!(journal.validate_selectors(&cfg, &snap).is_err());
+    snap = Snapshot::parse(String::new(), "default dev eth2 table 1000 proto 99", "");
+    assert!(journal.validate_selectors(&cfg, &snap).is_err());
 }

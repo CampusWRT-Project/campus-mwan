@@ -12,13 +12,19 @@ fn capture() -> io::Result<(UnixStream, Stdio)> {
     Ok((reader, Stdio::from(OwnedFd::from(writer))))
 }
 
-fn drain(stream: &mut UnixStream, data: &mut Vec<u8>) -> io::Result<bool> {
+fn drain(stream: &mut UnixStream, data: &mut Vec<u8>) -> io::Result<Option<usize>> {
     let mut buf = [0; 8192];
     match stream.read(&mut buf) {
-        Ok(0) => Ok(false),
+        Ok(0) => Ok(None),
         Ok(n) => {
+            if data.len() + n > 131072 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated command dump",
+                ));
+            }
             data.extend_from_slice(&buf[..n]);
-            Ok(true)
+            Ok(Some(n))
         }
         Err(e)
             if matches!(
@@ -26,7 +32,7 @@ fn drain(stream: &mut UnixStream, data: &mut Vec<u8>) -> io::Result<bool> {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             ) =>
         {
-            Ok(false)
+            Ok(Some(0))
         }
         Err(e) => Err(e),
     }
@@ -68,6 +74,8 @@ fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
         .stdout(stdout)
         .stderr(stderr)
         .spawn()?;
+    // Command is reusable and otherwise retains both writer descriptors.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let deadline = Instant::now() + timeout;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -79,10 +87,11 @@ fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
             ));
         }
         let status = child.try_wait()?;
-        if drain(&mut out, &mut stdout)? | drain(&mut err, &mut stderr)? {
+        let (a, b) = (drain(&mut out, &mut stdout)?, drain(&mut err, &mut stderr)?);
+        if a.unwrap_or_default() + b.unwrap_or_default() > 0 {
             continue;
         }
-        if let Some(status) = status {
+        if let (Some(status), None, None) = (status, a, b) {
             return Ok(Output {
                 status,
                 stdout,
@@ -113,6 +122,14 @@ mod tests {
         .unwrap();
         assert_eq!(out.stdout.len(), 131072);
         assert_eq!(out.stderr, b"error\n");
+        for cmd in ["head -c 131073 /dev/zero", "head -c 131073 /dev/zero >&2"] {
+            assert_eq!(
+                bounded_output(Command::new("sh").args(["-c", cmd]))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         let error = run(Command::new("sleep").arg("20"), Duration::from_millis(75)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }

@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
-use crate::config::{ProbeMode, WanConfig};
+use crate::config::{ProbeMode, Sentinel, WanConfig};
 
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -183,6 +183,73 @@ fn send_echo(fd: RawFd, ip: Ipv4Addr, ident: u16, seq: u16) -> Option<()> {
     (sent == pkt.len() as isize).then_some(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Reply {
+    More,
+    Match,
+    Portal,
+    Outage,
+}
+
+fn classify(data: &[u8], expected: &Sentinel, received: usize) -> Reply {
+    let eof = received == 0;
+    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if eof || data.len() >= 2048 {
+            Reply::Outage
+        } else {
+            Reply::More
+        };
+    };
+    let Ok(headers) = std::str::from_utf8(&data[..end]) else {
+        return Reply::Outage;
+    };
+    let mut lines = headers.split("\r\n");
+    let mut status = lines.next().unwrap_or("").split(' ');
+    if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        return Reply::Outage;
+    }
+    let code = status.next();
+    if matches!(code, Some("301" | "302" | "303" | "307" | "308")) {
+        return Reply::Portal;
+    }
+    let mut length = None;
+    for line in lines {
+        let Some((key, val)) = line.split_once(':') else {
+            return Reply::Outage;
+        };
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Reply::Outage;
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let Ok(n) = val.trim().parse::<usize>() else {
+                return Reply::Outage;
+            };
+            if length.replace(n).is_some() {
+                return Reply::Outage;
+            }
+        }
+    }
+    let body = &data[end + 4..];
+    match (code, expected) {
+        (Some("204"), Sentinel::NoContent) if body.is_empty() && length.unwrap_or(0) == 0 => {
+            Reply::Match
+        }
+        (Some("200"), Sentinel::Body(value)) => {
+            if length.is_some_and(|n| n != value.len()) || !value.as_bytes().starts_with(body) {
+                Reply::Portal
+            } else if !eof && length != Some(body.len()) && data.len() < 2048 {
+                Reply::More
+            } else if body == value.as_bytes() {
+                Reply::Match
+            } else {
+                Reply::Portal
+            }
+        }
+        (Some("200" | "204"), _) => Reply::Portal,
+        _ => Reply::Outage,
+    }
+}
+
 enum Attempt {
     Echo {
         fd: OwnedFd,
@@ -192,7 +259,7 @@ enum Attempt {
         stream: TcpStream,
         request: Vec<u8>,
         written: usize,
-        prefix: [u8; 13],
+        prefix: Vec<u8>,
         used: usize,
     },
 }
@@ -219,7 +286,12 @@ impl Attempt {
         }
         let (ip, port, request) = if wan.probe_mode == ProbeMode::Http {
             let (ip, port, path) = parse_http_target(target)?;
-            let head = format!("HEAD {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: campus-mwan/0.1\r\nConnection: close\r\n\r\n");
+            let method = if wan.sentinel.is_some() {
+                "GET"
+            } else {
+                "HEAD"
+            };
+            let head = format!("{method} {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: campus-mwan/0.1\r\nConnection: close\r\n\r\n");
             (ip, port, head.into_bytes())
         } else {
             let (ip, port) = parse_ip_port(target, 80)?;
@@ -230,7 +302,7 @@ impl Attempt {
             stream,
             request,
             written: 0,
-            prefix: [0; 13],
+            prefix: vec![0; if wan.sentinel.is_some() { 2048 } else { 13 }],
             used: 0,
         })
     }
@@ -260,7 +332,13 @@ impl Attempt {
 
     // Do only one nonblocking operation per socket so a split HTTP response
     // or unrelated ICMP traffic never stalls another target.
-    fn advance(&mut self, ident: u16, seq: u16) -> io::Result<bool> {
+    fn advance(
+        &mut self,
+        ident: u16,
+        seq: u16,
+        expect: Option<&Sentinel>,
+        transport: &mut bool,
+    ) -> io::Result<bool> {
         match self {
             Self::Echo { fd, ip } => {
                 let mut buf = [0u8; 256];
@@ -283,6 +361,7 @@ impl Attempt {
                     if let Some(e) = stream.take_error()? {
                         return Err(e);
                     }
+                    *transport = true;
                     if request.is_empty() {
                         return Ok(true);
                     }
@@ -296,10 +375,18 @@ impl Attempt {
                     return Ok(false);
                 }
                 let n = stream.read(&mut prefix[*used..])?;
+                *used += n;
+                if let Some(expected) = expect {
+                    return match classify(&prefix[..*used], expected, n) {
+                        Reply::More => Ok(false),
+                        Reply::Match => Ok(true),
+                        Reply::Portal => Err(io::ErrorKind::InvalidData.into()),
+                        Reply::Outage => Err(io::ErrorKind::UnexpectedEof.into()),
+                    };
+                }
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                *used += n;
                 if *used != prefix.len() {
                     return Ok(false);
                 }
@@ -314,6 +401,10 @@ impl Attempt {
 
 pub(super) struct Round<'a> {
     wan: &'a WanConfig,
+    pub transport: bool,
+    pub portals: usize,
+    pub local_error: bool,
+    pub launched: usize,
     ident: u16,
     seq: u16,
     start: Instant,
@@ -322,6 +413,9 @@ pub(super) struct Round<'a> {
 }
 
 impl<'a> Round<'a> {
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
     pub fn new(wan: &'a WanConfig, ident: u16, seq: u16, start: Instant) -> Self {
         Self {
             wan,
@@ -329,6 +423,10 @@ impl<'a> Round<'a> {
             seq,
             start,
             active: Vec::new(),
+            transport: false,
+            portals: 0,
+            local_error: false,
+            launched: 0,
             polls: Vec::new(),
         }
     }
@@ -351,6 +449,9 @@ impl super::ProbeRound for Round<'_> {
                 self.active.remove(1);
             }
             self.active.push((attempt, started));
+            self.launched += 1;
+        } else {
+            self.local_error = true
         }
     }
     fn wait(&mut self, timeout: Duration) -> Option<u32> {
@@ -367,6 +468,7 @@ impl super::ProbeRound for Round<'_> {
             )
         };
         if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            self.local_error = true;
             self.active.clear();
         }
         if ready <= 0 {
@@ -384,12 +486,21 @@ impl super::ProbeRound for Round<'_> {
             if pfd.revents & pfd.events == 0 {
                 return false;
             }
-            match attempt.advance(self.ident, self.seq) {
+            match attempt.advance(
+                self.ident,
+                self.seq,
+                self.wan.sentinel.as_ref(),
+                &mut self.transport,
+            ) {
                 Ok(true) => {
                     result = Some(started.elapsed().as_micros().max(1) as u32);
                     false
                 }
                 Ok(false) => true,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    self.portals += 1;
+                    false
+                }
                 Err(e) => matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
@@ -403,6 +514,34 @@ impl super::ProbeRound for Round<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_service_never_accepts_portals() {
+        let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let redirect = b"HTTP/1.1 302 Found\r\n\r\n";
+        let wrong = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nlogin";
+        for response in [ok.as_slice(), redirect, wrong] {
+            assert!(http_success(response));
+        }
+        assert_eq!(classify(ok, &Sentinel::NoContent, 1), Reply::Match);
+        for response in [redirect.as_slice(), wrong] {
+            assert_eq!(classify(response, &Sentinel::NoContent, 0), Reply::Portal);
+        }
+        let body = Sentinel::Body("alive".into());
+        assert_eq!(classify(wrong, &body, 0), Reply::Portal);
+        assert_eq!(
+            classify(b"HTTP/1.1 200 OK\r\n\r\nali", &body, 1),
+            Reply::More
+        );
+        assert_eq!(
+            classify(b"HTTP/1.1 200 OK\r\n\r\nalive", &body, 0),
+            Reply::Match
+        );
+        assert_eq!(
+            classify(b"HTTP/1.1 503 Error\r\n\r\n", &body, 0),
+            Reply::Outage
+        );
+    }
 
     #[test]
     fn icmp_checksum_validates_rfc1071() {

@@ -1,6 +1,12 @@
 """Verify the legacy Aya map contract without loading the packaged classifier."""
 
+import argparse
+import gzip
+import hashlib
+import json
 from pathlib import Path
+import platform
+import stat
 import re
 import struct
 import subprocess
@@ -22,8 +28,15 @@ MAPS = {
 }
 
 
+TRUSTED = "d2c8a60b409010e0908b8d5ec294cf5fc1460a60eb5c3ee89b3b872e75f788eb"
+
+
 def check(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        sys.exit("Not a plain file")
     data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != TRUSTED:
+        sys.exit('Packaged classifier digest mismatch')
     if (data[:6] != b'\x7fELF\x02\x01' or
             struct.unpack_from('<HH', data, 16) != (1, 247)):
         sys.exit('Expected relocatable little-endian ELF64 BPF')
@@ -58,5 +71,73 @@ def check(path):
     print(f'mwan_lan_ingress and {len(seen)} packaged maps verified')
 
 
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def inventory(elf, core, target):
+    root = Path("openwrt/campus-mwan")
+    makefile = (root / "Makefile").read_text()
+    if not target or not core.is_file() or core.is_symlink():
+        sys.exit("Expected a plain built core and its target")
+    arch = target.split("-")[0]
+    machine = {"x86_64": 62, "aarch64": 183, "arm": 40, "mipsel": 8, "riscv64gc": 243}.get(arch)
+    header = core.read_bytes()[:20]
+    if (header[:4] != b"\x7fELF" or header[5] != 1 or
+            int.from_bytes(header[18:20], 'little') != machine):
+        sys.exit("Wrong core architecture or byte order")
+    members = [
+        (core, "usr/bin/mwan-core", "core", 0o755),
+        (elf, "usr/lib/campus-mwan/mwan-ebpf", "classifier", 0o644),
+        (root / "files/campusmwan.init", "etc/init.d/campusmwan", "init", 0o755),
+        (root / "files/campusmwan.hotplug", "etc/hotplug.d/iface/75-campusmwan", "hotplug", 0o755),
+        (root / "files/campusmwan.config", "etc/config/campusmwan", "config", 0o600),
+    ]
+    files = []
+    for source, destination, kind, mode in members:
+        if not stat.S_ISREG(source.lstat().st_mode):
+            sys.exit(f"Unexpected member {source}")
+        blob = source.read_bytes()
+        if not blob or (kind in ("init", "hotplug", "config") and b"\r" in blob):
+            sys.exit(f"Empty or non-LF member {source}")
+        if kind in ("init", "core") and not source.stat().st_mode & 0o111:
+            sys.exit(f"Missing executable mode {source}")
+        install = {0o755: "BIN", 0o644: "DATA", 0o600: "CONF"}[mode]
+        if not re.search(rf"\$\(INSTALL_{install}\).*? \$\(1\)/{re.escape(destination)}$", makefile, re.M):
+            sys.exit(f"Unexpected install mode or path {destination}")
+        files.append({"path": destination, "kind": kind, "bytes": len(blob),
+                      "sha256": hashlib.sha256(blob).hexdigest(), "mode": f"{mode:04o}",
+                      "gzip_bytes": len(gzip.compress(blob, mtime=0)), "qualification": "host_candidate"})
+    metadata = dict(re.findall(r"^PKG_(NAME|VERSION|RELEASE):=(\S+)", makefile, re.M))
+    if set(metadata) != {"NAME", "VERSION", "RELEASE"}:
+        sys.exit("Incomplete package identity")
+    return {
+        "schema_version": 1, "role": "companion", "package": metadata["NAME"],
+        "version": metadata["VERSION"], "release": metadata["RELEASE"],
+        "commit": run("git", "rev-parse", "HEAD"),
+        "dirty": bool(run("git", "status", "--porcelain")),
+        "target": target, "endianness": "little", "ebpf_abi": 2,
+        "kernel": platform.release(), "requires": ["sched_cls", "clsact", "bpf", "policy_routing"],
+        "toolchain": run("rustc", "-Vv"), "files": files, "maps": MAPS,
+        "storage": {"unpacked_bytes": sum(f["bytes"] for f in files),
+                    "gzip_member_bytes": sum(f["gzip_bytes"] for f in files),
+                    "ipk_bytes": None, "upgrade_peak_bytes": None},
+        "tests": ["elf-identity", "map-contract", "openwrt-syntax", "policy", "rpc-fixtures", "workspace"],
+        "publishable": False, "qualification": "unsigned_host_candidate",
+    }
+
+
 if __name__ == '__main__':
-    check(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("elf", type=Path)
+    parser.add_argument("--core", type=Path)
+    parser.add_argument("--target")
+    parser.add_argument("--manifest", type=Path)
+    args = parser.parse_args()
+    check(args.elf)
+    if args.manifest:
+        if not args.core or not args.target:
+            parser.error("--manifest needs --core and --target")
+        data = inventory(args.elf, args.core, args.target)
+        args.manifest.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n")
+        print(f"Verified {len(data['files'])} candidate members, {data['storage']['unpacked_bytes']} bytes")

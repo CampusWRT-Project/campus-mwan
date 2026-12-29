@@ -10,14 +10,23 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Check packaged classifier
         run: python3 scripts/check-elf.py openwrt/campus-mwan/files/mwan-ebpf
       - name: Check OpenWrt files
         run: |
           sudo apt-get update
-          sudo apt-get install -y busybox
+          sudo apt-get install -y busybox cmake libjson-c-dev
+          git init -q "$RUNNER_TEMP/ucode"
+          git -C "$RUNNER_TEMP/ucode" fetch -q --depth=1 https://github.com/jow-/ucode.git c26214c683b6b1ff3d2b1ec1a37a4796b456d7db
+          git -C "$RUNNER_TEMP/ucode" checkout -q --detach FETCH_HEAD
+          cmake -S "$RUNNER_TEMP/ucode" -B "$RUNNER_TEMP/uc" -DUBUS_SUPPORT=OFF -DUCI_SUPPORT=OFF -DULOOP_SUPPORT=OFF
+          cmake --build "$RUNNER_TEMP/uc" --parallel 2
+          export UCODE="$RUNNER_TEMP/uc/ucode" UCODE_LIB="$RUNNER_TEMP/uc"
+          "$UCODE" -L "$UCODE_LIB" -cdynlink=uci -o "$RUNNER_TEMP/rpc.uc" openwrt/luci-app-campus-mwan/root/usr/share/rpcd/ucode/luci.campusmwan
+          python3 scripts/check-rpc.py
           for script in openwrt/campus-mwan/files/campusmwan.{init,hotplug}; do
+            if grep -q $'\r' "$script"; then exit 1; fi
             sh -n "$script"
             dash -n "$script"
             busybox ash -n "$script"
@@ -34,3 +43,18 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           cargo build --release --locked -p mwan-core
+          busybox ash scripts/check-policy.sh target/release/mwan-core
+          printf 'wan w eth1 1 10 1000 none - 2000 1000 3 2 -\n' > "$RUNNER_TEMP/test.policy"
+          target/release/mwan-core --check-policy --config "$RUNNER_TEMP/test.policy" | grep -q '1 WANs'
+          printf 'mode=typo\n' >> "$RUNNER_TEMP/test.policy"
+          if target/release/mwan-core --check-policy --config "$RUNNER_TEMP/test.policy"; then exit 1; fi
+      - name: Generate unsigned companion inventory
+        run: |
+          python3 scripts/check-elf.py openwrt/campus-mwan/files/mwan-ebpf \
+            --core target/release/mwan-core --target "$(rustc -vV | sed -n 's/^host: //p')" \
+            --manifest "$RUNNER_TEMP/manifest.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: campus-mwan-host-inventory
+          path: ${{ runner.temp }}/manifest.json
+          if-no-files-found: error

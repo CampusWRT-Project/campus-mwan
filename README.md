@@ -36,7 +36,11 @@ This preserves full conntrack/NAT compatibility, clean coexistence with other `c
 | `campus-qos` | `0x0100_0000` | P1-Media mark | `clsact` (`SchedClassifier`) |
 | **`campus-mwan`** | **`0xFC00_0000`** | `0x0400_0000` (WAN0) .. `0x6000_0000` (WAN23) | **`SchedClassifier` (TCX / `clsact`) ingress** |
 
-> **Note on Flow Offloading**: Software/hardware flow offloading bypasses `clsact` ingress for already-offloaded established flows. Existing sticky sessions continue on their assigned WAN, while mid-stream failover on offloaded flows requires disabling flow offloading or enabling `flush_ct_on_fail`.
+> **Offload boundary**
+>
+> Established offloaded flows may bypass TC and nftables.
+> Keep routing on the software path until the board verifies scoped eviction.
+> Sticky selection cannot migrate an established NAT session.
 
 ## Features (v0.1)
 
@@ -110,14 +114,50 @@ client 192.168.100.50 mode lowest_rtt
 
 Use a unique name for each WAN and dedicate a separate routing table to it.
 The default IDs are 1000–1023.
-Custom IDs must be in 100–65000, excluding the Linux tables 253–255.
-The daemon flushes its managed tables on shutdown and when they are retired.
+Custom IDs must be in 100–65000, excluding Linux tables 253–255 and
+CampusGuard tables 1240 and 1241. Both Guard IDs stay reserved on an empty host.
+Duplicate IDs, conflicting names, unknown modes and ambiguous pins are errors.
+The daemon removes only the exact rules and routes it recorded. Unattributed
+entries, even ones tagged protocol 242, block activation in dedicated tables.
+Check the previous owner's state before retrying a failed handover.
 Reserve rule priorities 900, 1000–1023, 1100–1123 and 1150 when route management is enabled.
 Use `--no-route-sync` if another service owns the routing policy.
 
+The init script runs `mwan-core --check-policy` before publishing the policy.
+The daemon checks again under the route locks before applying it. A version 1
+`/tmp/campuswrt/budget.json` for the current boot caps enabled WANs at
+`limits.mwan_lines` (4, 12 or 24 for 128, 256 or 512 MiB). Excess plans fail
+with `budget_exceeded`. Missing, other-boot or other-version grants leave the
+standalone ceiling of 24 in place. Unreadable or malformed grants fail closed.
+
+Each routing transaction holds `/var/lock/campuswrt-owner.lock` and then
+`/var/lock/campusmwan-route.lock` through readback or rollback, including
+cleanup. A two-second shared deadline bounds contention. A `lock_busy` receipt
+is retryable, retains the applied generation and reports `ready: false`.
+The private `writer.lock` only serializes daemon instances. Tests may override
+`CAMPUSWRT_LOCK_DIR` and `CAMPUSWRT_BUDGET_FILE`.
+
 Probe targets are comma-separated IPv4 addresses with optional ports.
 HTTP targets may include `http://` and a path.
-The prober uses HEAD and accepts status codes 200–399.
+By default the prober uses HEAD and accepts status codes 200–399.
+To observe service availability, configure two distinct IPv4 HTTP endpoints
+and set the interface option `service_expect` to `204` or `200:alive`. An exact
+200 body can contain up to 64 letters, digits, underscores, dots or hyphens.
+The service check uses GET and never follows redirects. Three adverse windows
+signal an outage or suspected captive portal. Two exact successes clear it.
+These observations do not initiate authentication or change routing weights.
+
+Set `group_id`, `dl_Bps`, `ul_Bps`, `group_dl_Bps` and `group_ul_Bps`
+together to describe a shared bottleneck in bytes per second. Every line in a
+group must declare the same ceilings. The equivalent standalone directives
+follow the WAN entry. Replace the documentation addresses with your endpoints.
+
+```ini
+wan a eth1 1 10 1000 http http://192.0.2.1/check,http://198.51.100.1/check 2000 1000 3 2 -
+service a 204
+capacity a shared 12500000 2500000 12500000 2500000
+```
+
 Use `none` to disable probing.
 A sticky timeout of zero disables expiry until eviction or failover.
 
@@ -138,6 +178,35 @@ Send `SIGHUP` to reload the policy without detaching eBPF.
 ```bash
 sudo kill -HUP "$MWAN_PID"
 ```
+
+Run `mwan-core --check-policy --config PATH` before applying a change.
+Init waits for a matching request in the root-private `receipt.json`. A failed
+or pending operation retains the previous applied generation. External routing
+remains unverified. In ABI v2, a health change alone cannot prove strict-path
+withdrawal.
+
+Global ECM invalidation stays disabled.
+On failover or an accepted reload, the daemon deletes conntrack entries by
+WAN reply destination if CampusGuard uses selective offload, nftables has
+a flowtable, or `flush_ct_on_fail=1` is set.
+An address change targets only the old IPv4 address.
+Shutdown evicts managed paths when offload is active.
+Requests hold both locks and skip addresses reassigned to another interface.
+A successful request does not prove hardware eviction.
+
+Read `mwan_stats.json` as a boot-bound v2 snapshot. Totals are available as
+decimal strings under `counters_u64`. A sample becomes stale at 10 seconds and
+expires after 15 seconds. The `campuswrt-read` grant exposes only
+`luci.campusmwan.summary_v2`. A separate `campuswrt-diagnose` grant permits
+`explain_selection`. The local equivalent takes the current applied generation.
+
+```bash
+sudo mwan-core --explain-selection '{"generation":1,"family":4,"src":"192.168.100.50","dst":"203.0.113.10","protocol":6,"sport":32000,"dport":443}'
+```
+
+The prediction assumes a cold sticky cache. It never reads the live LRU.
+Non-initial IPv4 fragments lack port information. The classifier skips native
+IPv6 and unstripped in-band VLAN headers.
 
 ## OpenWrt Packaging
 

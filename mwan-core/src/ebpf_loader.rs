@@ -18,6 +18,7 @@ use crate::prober::LinkState;
 pub struct MwanEbpfEngine {
     bpf: Ebpf,
     iface: String,
+    ifindex: u32,
     last_mode: Option<u32>,
     slot_devices: Vec<(String, String)>,
     last_sticky_mode: Option<u32>,
@@ -40,6 +41,12 @@ impl MwanEbpfEngine {
     ) -> Result<Self, String> {
         let bytes = fs::read(obj_path)
             .map_err(|e| format!("failed to read eBPF object {}: {e}", obj_path.display()))?;
+        if crate::receipt::digest(&bytes)
+            != "d2c8a60b409010e0908b8d5ec294cf5fc1460a60eb5c3ee89b3b872e75f788eb"
+        {
+            return Err("untrusted classifier identity".into());
+        }
+        let ifindex = crate::route_sync::ifindex(iface).ok_or("missing ingress device")?;
         let mut loader = EbpfLoader::new();
         loader.btf(None);
         let mut bpf = loader
@@ -69,6 +76,7 @@ impl MwanEbpfEngine {
         let mut engine = Self {
             bpf,
             iface: iface.to_string(),
+            ifindex,
             last_mode: None,
             slot_devices: Vec::new(),
             last_sticky_mode: None,
@@ -272,6 +280,81 @@ impl MwanEbpfEngine {
         Ok(())
     }
 
+    pub fn schedule(&self) -> &WanSchedule {
+        &self.schedule
+    }
+
+    pub fn verify(&self, cfg: &LoadedConfig) -> Result<(), String> {
+        self.verify_schedule()?;
+        let map = |key: &str| self.bpf.map(key).ok_or("missing map");
+        let cast = |e: aya::maps::MapError| e.to_string();
+        let wans = Array::<_, WanState>::try_from(map("WAN_TABLE")?).map_err(cast)?;
+        for (index, expected) in self.wan_cache.iter().enumerate() {
+            if !wans
+                .get(&(index as u32), 0)
+                .is_ok_and(|s| same_state(&s, expected))
+            {
+                return Err("WAN readback mismatch".into());
+            }
+        }
+        let global = Array::<_, GlobalConfig>::try_from(map("GLOBAL_CFG")?).map_err(cast)?;
+        let mut expected = cfg.global;
+        if !cfg.client_rules.is_empty() {
+            expected.flags |= CFG_FLAG_HAS_CLIENT_RULES
+        }
+        if !cfg.lpm_rules.is_empty() {
+            expected.flags |= CFG_FLAG_HAS_LPM_RULES
+        }
+        if global.get(&0, 0).ok() != Some(expected) {
+            return Err("global readback mismatch".into());
+        }
+        let clients =
+            BpfHashMap::<_, u32, PolicyRule>::try_from(map("CLIENT_POLICY")?).map_err(cast)?;
+        let actual = clients
+            .keys()
+            .take(257)
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(cast)?;
+        if actual.len() != cfg.client_rules.len()
+            || cfg.client_rules.iter().any(|r| {
+                !actual.contains(&r.ip_host) || clients.get(&r.ip_host, 0).ok() != Some(r.rule)
+            })
+        {
+            return Err("client keyset mismatch".into());
+        }
+        let lpm = LpmTrie::<_, u32, PolicyRule>::try_from(map("POLICY_LPM")?).map_err(cast)?;
+        let keys = lpm
+            .keys()
+            .take(1025)
+            .map(|k| k.map(|k| (k.prefix_len(), k.data())))
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(cast)?;
+        if keys.len() != cfg.lpm_rules.len()
+            || cfg.lpm_rules.iter().any(|r| {
+                let net = ipv4_to_lpm_key(r.net_host);
+                !keys.contains(&(r.prefix_len, net))
+                    || lpm.get(&LpmKey::new(r.prefix_len, net), 0).ok() != Some(r.rule)
+            })
+        {
+            return Err("LPM keyset mismatch".into());
+        }
+        let prog: &SchedClassifier = self
+            .bpf
+            .program("mwan_lan_ingress")
+            .ok_or("missing classifier")?
+            .try_into()
+            .map_err(|_| "wrong classifier type")?;
+        let id = prog.info().map_err(|e| e.to_string())?.id();
+        if crate::route_sync::ifindex(&self.iface) != Some(self.ifindex)
+            || !(SchedClassifier::query_tcx(&self.iface, TcAttachType::Ingress)
+                .is_ok_and(|(_, progs)| progs.iter().any(|p| p.id() == id))
+                || crate::route_sync::classic_ingress(&self.iface, id))
+        {
+            return Err("unverified ingress attachment".into());
+        }
+        Ok(())
+    }
+
     pub fn verify_schedule(&self) -> Result<(), String> {
         let map: Array<_, WanSchedule> = self
             .bpf
@@ -328,7 +411,11 @@ impl MwanEbpfEngine {
             .try_into()
             .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
         wmap.set(slot, value, 0)
-            .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))
+            .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
+        if !wmap.get(&slot, 0).is_ok_and(|s| same_state(&s, &value)) {
+            return Err("health readback failed".into());
+        }
+        Ok(())
     }
 
     /// Clears `STICKY_FLOW` entries when routing mode changes so new selection takes effect immediately.

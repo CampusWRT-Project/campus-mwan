@@ -1,18 +1,26 @@
 {
-  "luci-app-campus-mwan": {
-    "description": "Grant UCI and ubus RPC access for CampusMWAN and optional Single-Line Multi-Dial",
+  "campuswrt-read": {
+    "description": "Anonymous CampusMWAN health summary",
     "read": {
-      "uci": [ "campusmwan" ],
-      "ubus": {
-        "luci.campusmwan": [ "stats" ],
-        "luci.multidial": [ "status" ]
-      }
+      "ubus": { "luci.campusmwan": [ "summary_v2" ] }
+    }
+  },
+  "campuswrt-diagnose": {
+    "description": "Synthetic CampusMWAN election for a verified generation",
+    "read": {
+      "ubus": { "luci.campusmwan": [ "explain_selection" ] }
+    }
+  },
+  "luci-app-campus-mwan": {
+    "description": "CampusMWAN legacy configuration editor",
+    "read": {
+      "ubus": { "luci.campusmwan": [ "summary_v2" ] }
     },
     "write": {
       "uci": [ "campusmwan" ],
       "ubus": {
-        "luci.campusmwan": [ "set_mode", "pin_client", "reload" ],
-        "luci.multidial": [ "save_and_apply" ]
+        "luci.campusmwan": [ "stats", "set_mode", "pin_client", "reload" ],
+        "luci.multidial": [ "status", "save_and_apply" ]
       }
     }
   }

@@ -27,7 +27,14 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 MWAN_PID=""
 SRV_PID=""
-TMP_DIR="$(mktemp -d /tmp/campus-mwan-e2e.XXXXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}"/campus-mwan-e2e.XXXXXXXX)"
+export CAMPUSWRT_LOCK_DIR="$TMP_DIR/locks" CAMPUSWRT_BUDGET_FILE="$TMP_DIR/budget.json"
+wait_mwan() {
+    python3 "$ROOT_DIR/scripts/wait_mwan.py" "$TMP_DIR" "$MWAN_PID" "$@" || {
+        cat "$TMP_DIR/mwan.log" "$TMP_DIR/receipt.json" >&2
+        return 1
+    }
+}
 created_namespaces=()
 # Keep local test requests inside the namespace, even on hosts with a proxy.
 export NO_PROXY='*' no_proxy='*'
@@ -99,10 +106,16 @@ EOF
 
 # Lightweight HTTP source-IP echo server inside ns_mw_isp (binds 0.0.0.0:8080)
 cat > "$TMP_DIR/echo_srv.py" <<'PYEOF'
-import http.server, socketserver
+import http.server, socketserver, sys
+from pathlib import Path
 
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ('/redirect','/wrong','/exact'):
+            self.send_response({'/redirect':302,'/wrong':200,'/exact':204}[self.path])
+            self.send_header("Content-Length","0")
+            self.end_headers()
+            return
         body = (self.client_address[0] + "\n").encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -119,12 +132,14 @@ class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-S(("0.0.0.0", 8080), H).serve_forever()
+server = S(("0.0.0.0", 8080), H)
+Path(sys.argv[1]).touch()
+server.serve_forever()
 PYEOF
 
-ip netns exec ns_mw_isp python3 "$TMP_DIR/echo_srv.py" &
+ip netns exec ns_mw_isp python3 "$TMP_DIR/echo_srv.py" "$TMP_DIR/listening" &
 SRV_PID=$!
-sleep 0.4
+python3 "$ROOT_DIR/scripts/wait_mwan.py" "$TMP_DIR" "$SRV_PID" server
 
 # Initial policy: failover mode, WAN1 (tcp probe) metric 10, WAN2 (icmp probe) metric 20
 # + LPM pin 203.0.113.99/32 -> wan2, + Client pin 192.168.200.20 -> wan2
@@ -141,13 +156,32 @@ flush_ct_on_fail=0
 
 wan wan1 veth_w1_r 3 10 1000 tcp 203.0.113.50:8080 400 250 3 2 -
 wan wan2 veth_w2_r 1 20 1001 icmp 203.0.113.50 400 250 3 2 -
+capacity wan1 shared 12500000 2500000 12500000 2500000
+capacity wan2 shared 6250000 1250000 12500000 2500000
 
 lpm 203.0.113.99/32 pin wan2 1
 client 192.168.200.20 pin wan2 1
 EOF
 
+# Check the daemon holds both locks even for readback and teardown. The
+# namespace-local fault injector can deny only read-only route lookups.
+mkdir "$TMP_DIR/bin"
+cat > "$TMP_DIR/bin/ip" <<'EOF'
+#!/bin/sh
+for lock in campuswrt-owner.lock campusmwan-route.lock; do
+    if flock -n "$CAMPUSWRT_LOCK_DIR/$lock" true; then
+        echo "missing $lock during ip $*" >> "$MW_TEST_DIR/unguarded"
+        exit 1
+    fi
+done
+case "$*" in
+    "-4 -N route get "*" mark "*) [ ! -f "$MW_TEST_DIR/deny-lookup" ] || exit 1 ;;
+esac
+exec "$MW_REAL_IP" "$@"
+EOF
+chmod 700 "$TMP_DIR/bin/ip"
 echo "=== Starting mwan-core in ns_mw_rtr ==="
-ip netns exec ns_mw_rtr "$MWAN_BIN" \
+ip netns exec ns_mw_rtr env MW_TEST_DIR="$TMP_DIR" MW_REAL_IP="$(command -v ip)" PATH="$TMP_DIR/bin:$PATH" "$MWAN_BIN" \
     --ebpf "$MWAN_EBPF" \
     --iface br_mw_lan \
     --config "$TMP_DIR/policy.conf" \
@@ -155,7 +189,7 @@ ip netns exec ns_mw_rtr "$MWAN_BIN" \
     --stats-interval-ms 500 > "$TMP_DIR/mwan.log" 2>&1 &
 MWAN_PID=$!
 
-sleep 1.8
+wait_mwan 1 1 applied ok probes
 cat "$TMP_DIR/mwan.log"
 
 # Test 1: eBPF attach (TCX on Linux >= 6.6 or clsact on < 6.6) + ip rule + route tables + rp_filter + probes
@@ -203,6 +237,56 @@ print(f"  probed rtt: wan1(tcp)={d['wans'][0]['rtt_ms']}ms, wan2(icmp)={d['wans'
 PYEOF
 pass "TCP (wan1) and ICMP (wan2) SO_BINDTODEVICE+SO_MARK probes both UP with RTT > 0"
 
+# Exercise the very same private records consumed by init, LuCI and QoS.
+PYTHONPATH="$ROOT_DIR/scripts" python3 -B - "$TMP_DIR" "$MWAN_BIN" "$MWAN_PID" <<'PYEOF'
+import json, stat, subprocess, sys
+from pathlib import Path
+from wait_mwan import wait_for
+root = Path(sys.argv[1])
+def record(name, cap):
+    path = root / name
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and path.stat().st_uid == 0
+    assert path.stat().st_size <= cap
+    return json.loads(path.read_bytes())
+receipt = record("receipt.json", 4096)
+assert receipt["schema_version"] == 1 and receipt["ready"], receipt
+assert receipt["applied_generation"] == receipt["desired_generation"] == 1
+assert all(receipt["checks"][key] is True for key in ("routes","rules","guard","schedule","maps","links","local_out"))
+subprocess.run([sys.argv[2], "--stats-file", str(root/"stats.json"), "--check-receipt", receipt["request_id"]], check=True)
+def snapshot():
+    stats = record("stats.json", 65536)
+    assert stats["schema_version"] == 2 and stats["validity"]["topology"], stats
+    assert stats["operation_id"] == receipt["operation_id"]
+    assert stats["local_out"]["table"] == 1000 and stats["groups"][0]["dl_Bps"] == 12500000
+    assert stats["instance_id"] == receipt["instance_id"]
+    assert stats["instance_start_ms"] <= stats["monotonic_ms"] <= stats["published_ms"]
+    assert stats["validity"]["capacity"] and stats["wans"][1]["ul_Bps"] == 1250000
+    for section in [stats["global"], *stats["wans"]]:
+        for key, value in section["counters_u64"].items():
+            assert value is None or value == str(section[key])
+    return stats
+first = snapshot()
+for src, dst, expected in [("192.168.200.10","203.0.113.50",0),("192.168.200.10","203.0.113.99",1),("192.168.200.20","203.0.113.50",1)]:
+    query = json.dumps(dict(generation=1,family=4,src=src,dst=dst,protocol=6,sport=10001,dport=8080))
+    result = json.loads(subprocess.check_output([sys.argv[2],"--stats-file",str(root/"stats.json"),"explain_selection",query]))
+    assert result["simulated_slot"] == expected and result["actual_sticky"] == "unknown", result
+def advanced():
+    current = snapshot()
+    if current["seq"] > first["seq"] and current["monotonic_ms"] > first["monotonic_ms"]:
+        return current
+second = wait_for(sys.argv[3], advanced, "newer seq and monotonic_ms")
+assert second["seq"] > first["seq"] and second["monotonic_ms"] > first["monotonic_ms"]
+for key in ("sticky_hits","sticky_misses","client_hits","lpm_hits"):
+    assert first["global"][key] == second["global"][key]
+print("  receipt checks=7/7, seq", first["seq"], "->", second["seq"], "predictions=3/3, sticky delta=0")
+PYEOF
+pass "applied receipt + monotonic stats + synthetic cold election"
+
+if [ -n "${UCODE:-}" ]; then
+    MWAN_LIVE_DIR="$TMP_DIR" python3 "$ROOT_DIR/scripts/check-rpc.py"
+    pass "ucode validates live owner PID, private snapshots and explain socket"
+fi
+
 # Test 2: Failover primary + sticky hits
 W1_OK=0
 for _ in 1 2 3 4 5; do
@@ -231,7 +315,7 @@ else
     fail "Per-client LAN rule expected 10.99.2.2, got '$CLI_SRC'"
 fi
 
-sleep 0.7
+wait_mwan 1 1 applied ok counters
 python3 - "$TMP_DIR/stats.json" <<'PYEOF'
 import json, sys
 g = json.load(open(sys.argv[1]))["global"]
@@ -252,10 +336,10 @@ table ip blk {
     }
 }
 EOF
-sleep 2.2
+wait_mwan 1 1 applied ok down
 
 FO_SRC=$(ip netns exec ns_mw_lan curl -s --max-time 2 --interface 192.168.200.10 http://203.0.113.50:8080/)
-sleep 0.7
+wait_mwan 1 1 applied ok rerouted
 if [ "$FO_SRC" = "10.99.2.2" ]; then
     pass "Automatic failover: WAN1 blackholed -> traffic immediately rerouted to WAN2 (10.99.2.2)"
 else
@@ -273,7 +357,7 @@ PYEOF
 pass "Prober marked wan1 DOWN and eBPF recorded failover_reroutes > 0"
 
 ip netns exec ns_mw_isp nft delete table ip blk
-sleep 1.6
+wait_mwan 1 1 applied ok recovered
 python3 - "$TMP_DIR/stats.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -296,9 +380,11 @@ flush_ct_on_fail=0
 
 wan wan1 veth_w1_r 3 10 1000 tcp 203.0.113.50:8080 400 250 3 2 -
 wan wan2 veth_w2_r 1 20 1001 icmp 203.0.113.50 400 250 3 2 -
+capacity wan1 shared 12500000 2500000 12500000 2500000
+capacity wan2 shared 6250000 1250000 12500000 2500000
 EOF
 kill -HUP "$MWAN_PID"
-sleep 0.6
+wait_mwan 2 2 applied ok
 
 C1=0
 C2=0
@@ -332,7 +418,7 @@ wan wan1 veth_w1_r 1 10 1000 http http://203.0.113.50:8080/health 350 250 3 2 -
 wan wan2 veth_w2_r 1 20 1001 tcp 203.0.113.50:8080 350 250 3 2 -
 EOF
 kill -HUP "$MWAN_PID"
-sleep 2.2
+wait_mwan 3 3 applied ok latency
 
 python3 - "$TMP_DIR/stats.json" <<'PYEOF'
 import json, sys
@@ -357,11 +443,79 @@ else
 fi
 
 # Test 8: Clean SIGTERM shutdown & teardown of ip rules + clsact filter
+# A rejected request must keep the previous revision and never imply readiness.
+printf 'mode=bad\n' >> "$TMP_DIR/policy.conf"
+kill -HUP "$MWAN_PID"
+wait_mwan 4 3 rejected invalid_policy
+python3 - "$TMP_DIR/receipt.json" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert not r["ready"] and r["applied_generation"] == 3 and r["desired_generation"] == 4, r
+print("  rejected request: desired=4 applied=3 ready=false")
+PYEOF
+pass "failed policy preserves last verified revision"
+
+# Return a 302 and wrong body through the real marked WAN socket.
+sed -i '/^mode=bad/d;s|http://203.0.113.50:8080/health|http://203.0.113.50:8080/redirect,http://203.0.113.99:8080/wrong|' "$TMP_DIR/policy.conf"
+echo "service wan1 204" >> "$TMP_DIR/policy.conf"
+kill -HUP "$MWAN_PID"
+wait_mwan 5 5 applied ok captive_suspected
+python3 - "$TMP_DIR/stats.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+wan = d["wans"][0]
+assert wan["link"] == "up" and wan["service"] == "captive_suspected" and wan["up"], wan
+assert d["applied_generation"] == 5, d
+PYEOF
+pass "302 + unexpected 200 preserve transport, signal captive after three windows"
+
+sed -i 's|8080/wrong|8080/exact|' "$TMP_DIR/policy.conf"
+kill -HUP "$MWAN_PID"
+wait_mwan 6 6 applied ok usable
+python3 - "$TMP_DIR/stats.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["wans"][0]["service"] == "usable" and d["applied_generation"] == 6, d
+PYEOF
+pass "exact 204 alternate proves service"
+
+touch "$TMP_DIR/deny-lookup"
+kill -HUP "$MWAN_PID"
+wait_mwan 7 6 failed readback_failed
+python3 - "$TMP_DIR/receipt.json" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["phase"] == "failed" and r["ready"] is False and r["applied_generation"] == 6 and r["desired_generation"] == 7, r
+PYEOF
+pass "failed kernel route lookup retained applied revision 6"
+
+# Block a real reload, compare kernel state, then allow the same operation to retry.
+exec 9>"$CAMPUSWRT_LOCK_DIR/campusmwan-route.lock"
+flock -w 3 9
+ip -n ns_mw_rtr -4 -N route show table all proto 242 > "$TMP_DIR/before.routes"
+ip -n ns_mw_rtr -4 -N rule show > "$TMP_DIR/before.rules"
+rm "$TMP_DIR/deny-lookup"
+sed -i 's/ 1001 tcp / 1201 tcp /' "$TMP_DIR/policy.conf"
+kill -HUP "$MWAN_PID"
+wait_mwan 8 6 failed lock_busy
+ip -n ns_mw_rtr -4 -N route show table all proto 242 | cmp - "$TMP_DIR/before.routes"
+ip -n ns_mw_rtr -4 -N rule show | cmp - "$TMP_DIR/before.rules"
+flock -u 9
+exec 9>&-
+wait_mwan 8 8 applied ok
+ip -n ns_mw_rtr -4 -N route show table 1201 proto 242 | grep -q '^default'
+pass "lock_busy retained revision 6 and all kernel tuples, retry applied revision 8"
+
 echo "=== Verifying clean SIGTERM teardown ==="
 kill -TERM "$MWAN_PID"
 wait "$MWAN_PID" || fail "mwan-core exited unsuccessfully on SIGTERM"
 MWAN_PID=""
-sleep 0.3
+
+if [ -s "$TMP_DIR/unguarded" ]; then
+    cat "$TMP_DIR/unguarded" >&2
+    exit 1
+fi
+pass "daemon ip calls held owner and route locks through cleanup"
 
 if ! ip -n ns_mw_rtr rule show | grep -q "0x4000000/0xfc000000" && \
    ! ip -n ns_mw_rtr rule show | grep -q "0x8000000/0xfc000000" && \

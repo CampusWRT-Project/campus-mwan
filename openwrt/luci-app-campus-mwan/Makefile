@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Support for CampusMWAN (Rust + Aya eBPF Multi-WAN)
-LUCI_DEPENDS:=+campus-mwan +luci-base
+LUCI_DEPENDS:=+campus-mwan +luci-base +ucode-mod-socket
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=0.1.0

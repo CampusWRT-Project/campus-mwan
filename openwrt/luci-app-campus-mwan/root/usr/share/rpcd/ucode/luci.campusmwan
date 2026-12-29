@@ -3,7 +3,8 @@
 
 'use strict';
 
-import { readfile } from 'fs';
+import { readfile, open, stat, lstat } from 'fs';
+import * as socket from 'socket';
 import { cursor } from 'uci';
 
 const VALID_MODES = { failover: true, weighted: true, lowest_rtt: true };
@@ -27,86 +28,201 @@ function saveChanges(u, sid, options) {
   return reloadService();
 }
 
+const DIR = '/tmp/campus-mwan/';
+let previous = null;
+
+function readPrivate(name, limit) {
+	const dir = lstat('/tmp/campus-mwan');
+	if (dir?.type != 'directory' || dir.uid !== 0 || dir.mode !== 448)
+		return null;
+	const path = DIR + name;
+	const entry = lstat(path);
+	if (!entry) return null;
+	if (entry.type != 'file') throw 'invalid file';
+	const f = open(path, 'r');
+	if (!f)
+		return null;
+	const meta = stat('/proc/self/fd/' + f.fileno());
+	const trusted = meta?.type == 'file' && meta.uid === 0 && meta.mode === 384 &&
+		meta.inode === entry.inode && meta.size > 0 && meta.size <= limit;
+	const raw = trusted ? f.read(limit + 1) : null;
+	f.close();
+	if (!raw || length(raw) != meta.size) throw 'invalid file';
+	return raw;
+}
+
+function uptimeMs() {
+	const parts = match(readfile('/proc/uptime') || '', /^([0-9]+)\.([0-9]{2}) /);
+	return parts ? int(parts[1], 10) * 1000 + int(parts[2], 10) * 10 : null;
+}
+
+function uint(n, max) {
+	return type(n) == 'int' && n >= 0 && n <= max;
+}
+
+function totals(obj) {
+	if (type(obj) != 'object')
+		return false;
+	for (let k, v in obj)
+		if (v !== null && (type(v) != 'string' || !match(v, /^(0|[1-9][0-9]{0,19})$/) ||
+		    (length(v) == 20 && v > '18446744073709551615')))
+			return false;
+	return true;
+}
+
+function unavailable(reason) {
+	return { running: false, reason, age_s: null, effective_configured_wans: null,
+		effective_healthy_wans: null, global: { healthy_wans: null, configured_wans: null }, wans: [] };
+}
+
+function legacy(data, mtime, wall) {
+	const old = unavailable('legacy');
+	if (!uint(data?.ts, wall) || !uint(mtime, wall) || wall - mtime > 15 || wall - data.ts > 15 ||
+	    type(data.wans) != 'array' || length(data.wans) > 24 ||
+	    data.global?.configured_wans !== length(data.wans) || !uint(data.global?.healthy_wans, length(data.wans)))
+		return unavailable('invalid');
+	old.age_s = wall - data.ts;
+	return old;
+}
+
+function project(raw, boot, instance, receipt, now, data) {
+	if (raw === null)
+		return unavailable('missing');
+	const invalid = unavailable('invalid');
+	if (length(raw) > 65536 || !uint(now, 9007199254740991))
+		return invalid;
+	if (data == null) {
+		try { data = json(raw); } catch (e) { return invalid; }
+	}
+	if (type(data) != 'object' || type(data.global) != 'object' || type(data.wans) != 'array' ||
+	    length(data.wans) > 24 || type(data.enabled) != 'bool' ||
+	    data.global.configured_wans !== length(data.wans) || !uint(data.global.healthy_wans, length(data.wans)))
+		return invalid;
+	if (data.schema_version !== 2 || data.producer !== 'campus-mwan' || data.role !== 'main' ||
+	    type(boot) != 'string' || !match(boot, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/) || data.boot_id !== boot || instance?.boot_id !== boot ||
+	    data.instance_id !== instance?.instance_id || type(data.instance_id) != 'string' ||
+	    !match(data.instance_id, /^[0-9a-f]{32}$/) ||
+	    !uint(data.seq, 4294967295) || data.seq < 1 ||
+	    !uint(data.instance_start_ms, now) || data.instance_start_ms !== instance.instance_start_ms ||
+	    !uint(data.monotonic_ms, now) || !uint(data.published_ms, now) ||
+	    data.instance_start_ms > data.monotonic_ms || data.monotonic_ms > data.published_ms ||
+	    !uint(data.valid_for_ms, 9007199254740991) || !data.valid_for_ms ||
+	    !uint(data.interval_ms, 60000) || !data.interval_ms ||
+	    !totals(data.counters_u64) || !totals(data.global.counters_u64) ||
+	    type(data.degraded) != 'bool' || type(data.validity) != 'object' ||
+	    !uint(data.effective_configured_wans, length(data.wans)) ||
+	    !uint(data.effective_healthy_wans, data.effective_configured_wans) ||
+	    data.effective_healthy_wans > data.global.healthy_wans)
+		return invalid;
+	const slots = {}, lines = {}, tables = {};
+	let healthy = 0;
+	for (let w in data.wans) {
+		if (type(w) != 'object' || !uint(w.slot, 23) || slots[w.slot] ||
+		    type(w.line_id) != 'string' || !length(w.line_id) || lines[w.line_id] ||
+		    !uint(w.table_id, 65000) || tables[w.table_id] ||
+		    type(w.up) != 'bool' || !totals(w.counters_u64))
+			return invalid;
+		slots[w.slot] = lines[w.line_id] = tables[w.table_id] = true;
+		if (w.up) healthy++;
+	}
+	if (healthy !== data.global.healthy_wans)
+		return invalid;
+	if (previous && previous.boot == boot) {
+		if (previous.id == data.instance_id) {
+			if (data.seq < previous.seq || data.monotonic_ms < previous.sample ||
+			    (data.seq == previous.seq && previous.raw !== raw))
+				return invalid;
+		} else if (data.instance_start_ms <= previous.start) {
+			return invalid;
+		}
+	}
+	const age = now - data.monotonic_ms;
+	if (age > 15000)
+		return unavailable('expired');
+	const applied = type(data.operation_id) == 'string' && match(data.operation_id, /^[0-9a-f]{32}$/) &&
+		uint(data.owner_generation, 4294967295) && uint(data.topology_generation, 4294967295) &&
+		receipt?.schema_version === 1 && receipt.owner === 'campus-mwan' &&
+		receipt.role === 'main' && receipt.boot_id === boot && receipt.instance_id === data.instance_id &&
+		receipt.ready === true && receipt.phase === 'applied' && receipt.operation_id === data.operation_id &&
+		uint(data.applied_generation, 4294967295) && data.applied_generation > 0 &&
+		receipt.desired_generation === data.applied_generation && receipt.applied_generation === data.applied_generation &&
+		receipt.owner_generation === data.owner_generation && receipt.topology_generation === data.topology_generation;
+	if (data.validity.topology === true && !applied)
+		return invalid;
+	previous = { boot, id: data.instance_id, start: data.instance_start_ms, seq: data.seq,
+		sample: data.monotonic_ms, raw };
+	const stale = age >= 10000 || age >= data.valid_for_ms;
+	data.running = data.enabled && !stale && applied && data.validity.topology === true;
+	data.age_s = age / 1000;
+	data.age_ms = age;
+	data.state = stale ? 'stale' : data.degraded || !data.running ? 'degraded' : 'fresh';
+	data.reason = stale ? 'stale' : !data.running || data.degraded ? 'degraded' :
+		!length(data.wans) ? 'empty' : !healthy ? 'unhealthy' :
+		healthy < length(data.wans) ? 'degraded' : 'healthy';
+	return data;
+}
+
+function snapshot() {
+	try {
+		const raw = readPrivate('mwan_stats.json', 65536);
+		if (!raw) return unavailable('missing');
+		const header = json(raw);
+		if (type(header) == 'object' && !('schema_version' in header))
+			return legacy(header, stat(DIR + 'mwan_stats.json')?.mtime, time());
+		const boot = trim(readfile('/proc/sys/kernel/random/boot_id'));
+		const instance = json(readPrivate('instance.json', 512));
+		if (!uint(instance.pid, 4194304) || !instance.pid)
+			return unavailable('invalid');
+		const proc = readfile('/proc/' + instance.pid + '/stat');
+		if (!proc || int(split(replace(proc, /^.*\) /, ''), ' ')[19], 10) !== instance.start_ticks)
+			return unavailable('invalid');
+		return project(raw, boot, instance, json(readPrivate('receipt.json', 4096)), uptimeMs(), header);
+	} catch (e) {
+		return unavailable('invalid');
+	}
+}
+
+function summary(data) {
+	const known = data.running === true;
+	const coverage = data.coverage_state;
+	return {
+		schema_version: 2,
+		state: data.state ?? data.reason, reason: data.reason, age_ms: data.age_ms ?? null,
+		configured: known ? data.global.configured_wans : null,
+		healthy: known ? data.global.healthy_wans : null,
+		coverage: type(coverage) == 'string' && match(coverage, /^(complete|partial|warming|stale|unsupported)$/) ? coverage : 'unknown',
+		applied_generation: known ? data.applied_generation : null,
+		phase: known ? 'applied' : 'unverified'
+	};
+}
+
 const methods = {
-	stats: {
-		call: function() {
-			const raw = readfile('/tmp/campus-mwan/mwan_stats.json');
-			let data = null;
-			let reason = 'corrupt';
-			if (raw == null) {
-				const u = cursor();
-				reason = u && u.get('campusmwan', 'main', 'enabled') == '0' ? 'disabled' : 'absent';
-			} else {
-				try { data = json(raw); } catch (e) { data = null; }
-				if (type(data) != 'object' || type(data.global) != 'object' ||
-				    type(data.wans) != 'array' || type(data.ts) != 'int' ||
-				    type(data.enabled) != 'bool' ||
-				    type(data.global.healthy_wans) != 'int' ||
-				    type(data.global.configured_wans) != 'int' ||
-				    data.global.configured_wans != length(data.wans) ||
-				    data.global.healthy_wans < 0 ||
-				    data.global.healthy_wans > data.global.configured_wans)
-					data = null;
-				if (data) {
-					for (let wan in data.wans) {
-						if (type(wan) != 'object' || type(wan.up) != 'bool') {
-							data = null;
-							break;
-						}
-					}
-				}
+	stats: { call: function() { return snapshot(); } },
+	summary_v2: {
+		call: function(req) {
+			if (length(keys(req?.args ?? {})))
+				return { error: 'unexpected_arguments' };
+			return summary(snapshot());
+		}
+	},
+	explain_selection: {
+		args: { generation: 0, family: 4, src: '', dst: '', protocol: 0, sport: 0, dport: 0, fragment: false, mark: 0 },
+		call: function(req) {
+			const encoded = sprintf('%J', req.args);
+			if (length(encoded) > 1024)
+				return { error: 'invalid_query' };
+			const sock = socket.connect({ path: DIR + 'explain.sock' }, null, { socktype: socket.SOCK_STREAM }, 200);
+			if (!sock)
+				return { error: 'unavailable' };
+			let result = { error: 'unavailable' };
+			try {
+				if (sock.send(encoded) == length(encoded) && (socket.poll(500, [sock, socket.POLLIN])?.[0]?.[1] & socket.POLLIN))
+					result = json(sock.recv(8192));
+			} catch (e) {
+				result = { error: 'invalid_response' };
 			}
-			const age = data ? time() - data.ts : null;
-			if (data) {
-				if (age < -5)
-					reason = 'clock_skew';
-				else if (age >= 10)
-					reason = 'stale';
-				else if (!data.enabled)
-					reason = 'disabled';
-				else if (data.degraded === true)
-					reason = 'degraded';
-				else if (!data.global.configured_wans)
-					reason = 'empty';
-				else if (!data.global.healthy_wans)
-					reason = 'unhealthy';
-				else
-					reason = data.global.healthy_wans < data.global.configured_wans ? 'degraded' : 'healthy';
-			}
-			if (!data || !data.enabled || age < -5 || age >= 10) {
-				return {
-					running: false,
-					degraded: false, degraded_reason: '',
-					effective_configured_wans: 0, effective_healthy_wans: 0,
-					reason,
-					age_s: age,
-					ts: data?.ts ?? null,
-					uptime_s: 0,
-					iface: data?.iface || 'br-lan',
-					mode: data?.mode || 'failover',
-					sticky_mode: data?.sticky_mode || 'dst',
-					global: {
-						total_pkts: 0, total_bytes: 0, total_bps: 0, total_pps: 0,
-						total_dev_rx_bps: 0, total_dev_tx_bps: 0,
-						bypassed_local: 0, client_hits: 0, lpm_hits: 0,
-						sticky_hits: 0, sticky_misses: 0, failover_reroutes: 0,
-						no_wan_up: 0, healthy_wans: 0, configured_wans: 0
-					},
-					rules: { client_count: 0, lpm_count: 0 },
-					wans: []
-				};
-			}
-			// Older producers publish only logical counts. Keep those snapshots usable.
-			data.degraded = data.degraded === true;
-			data.degraded_reason = type(data.degraded_reason) == 'string' ? data.degraded_reason : '';
-			if (type(data.effective_configured_wans) != 'int')
-				data.effective_configured_wans = data.global.configured_wans;
-			if (type(data.effective_healthy_wans) != 'int')
-				data.effective_healthy_wans = data.global.healthy_wans;
-			data.running = true;
-			data.age_s = age;
-			data.reason = reason;
-			return data;
+			sock.close();
+			return result;
 		}
 	},
 
@@ -144,9 +260,12 @@ const methods = {
 		args: {
 			ip: '',
 			target: '',
-			fallback: 1
+			fallback: 1,
+			family: 'ipv4'
 		},
 		call: function(req) {
+			if ((req.args?.family ?? 'ipv4') !== 'ipv4')
+				return { ok: false, error: 'IPv4 only' };
 			const ip = req.args?.ip ?? '';
 			const m = match(ip, /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/);
 			if (!m || +m[1] > 255 || +m[2] > 255 || +m[3] > 255 || +m[4] > 255)
@@ -156,16 +275,27 @@ const methods = {
 			if (!match(target, /^[A-Za-z0-9_-]{1,32}$/))
 				return { ok: false, error: 'invalid target wan' };
 
-			const fb = +(req.args?.fallback ?? 1) ? '1' : '0';
+			if (req.args?.fallback !== 0 && req.args?.fallback !== 1)
+				return { ok: false, error: 'invalid fallback' };
+			const fb = req.args.fallback ? '1' : '0';
 
 			const u = cursor();
 			if (!u || !u.load('campusmwan'))
 				return { ok: false, error: 'cannot load UCI configuration' };
-			let sid = null;
-			u.foreach('campusmwan', 'rule', (s) => {
-				if (s.type == 'client' && s.match == ip)
-					sid = s['.name'];
+			let sid = null, matches = 0, targets = 0;
+			u.foreach('campusmwan', 'interface', (s) => {
+				if ((s.enabled ?? '1') == '1' && (s['.name'] == target || s.device == target))
+					targets++;
 			});
+			if (targets != 1 || (fb == '0' && u.get('campusmwan', 'main', 'manage_routes') == '0'))
+				return { ok: false, error: 'unresolved or ambiguous IPv4 pin' };
+			u.foreach('campusmwan', 'rule', (s) => {
+				if (s.type == 'client' && s.match == ip) {
+					matches++;
+					sid = s['.name'];
+				}
+			});
+			if (matches > 1) return { ok: false, error: 'duplicate client' };
 			if (!sid)
 				sid = u.add('campusmwan', 'rule');
 			const res = saveChanges(u, sid, {

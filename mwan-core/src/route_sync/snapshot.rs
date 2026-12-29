@@ -2,6 +2,7 @@
 //! routes, while numeric iproute2 output also includes policy tables.
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
@@ -35,16 +36,22 @@ pub(super) struct Snapshot {
     pub interfaces: BTreeMap<String, Interface>,
     pub tables: BTreeMap<u32, Vec<Route>>,
     // Separate from owned entries so disposal cannot mutate foreign routes.
-    foreign: BTreeMap<u32, Vec<(String, u32)>>,
+    pub(super) foreign: BTreeMap<u32, Vec<(String, u32)>>,
 }
 
 impl Snapshot {
     pub fn read() -> Result<Self, String> {
         let rules = read_ip(&["rule", "show"])?;
         let routes = read_ip(&["route", "show", "table", "all"])?;
-        let main = fs::read_to_string("/proc/net/route")
+        let mut main = String::new();
+        fs::File::open("/proc/net/route")
+            .and_then(|f| f.take(131073).read_to_string(&mut main))
             .map_err(|e| format!("read /proc/net/route: {e}"))?;
-        if !main.starts_with("Iface") {
+        if rules.is_empty()
+            || main.len() > 131072
+            || !main.ends_with('\n')
+            || !main.starts_with("Iface")
+        {
             return Err("invalid /proc/net/route header".into());
         }
         let mut snapshot = Self::parse(rules, &routes, &main);
@@ -187,6 +194,9 @@ pub(super) fn read_ip(args: &[&str]) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    if !out.stdout.is_empty() && !out.stdout.ends_with(b"\n") {
+        return Err("truncated ip output".into());
+    }
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
@@ -198,9 +208,43 @@ pub(super) enum Route {
 }
 
 impl Route {
-    fn parse(line: &str) -> Option<(u32, Self)> {
+    pub(super) fn parse(line: &str) -> Option<(u32, Self)> {
         let table = field(line, "table")?.parse().ok()?;
         if field(line, "proto")? != PROTOCOL {
+            return None;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut words = line.split_whitespace();
+        let first = words.next()?;
+        let guard = matches!(first, "unreachable" | "7");
+        if guard {
+            words.next()?;
+        }
+        while let Some(key) = words.next() {
+            if !seen.insert(key) {
+                return None;
+            }
+            match key {
+                "table" | "proto" | "metric" => {
+                    words.next()?;
+                }
+                "src" | "via" if !guard => {
+                    words.next()?.parse::<Ipv4Addr>().ok()?;
+                }
+                "dev" if !guard => {
+                    words.next()?;
+                }
+                "scope" if !guard && matches!(words.next()?, "253" | "link") => {}
+                "onlink" if !guard => {}
+                _ => return None,
+            }
+        }
+        if (first == "default" && seen.contains("via") && seen.contains("scope"))
+            || (first != "default" && seen.contains("onlink"))
+        {
+            return None;
+        }
+        if seen.contains("via") != seen.contains("onlink") && !guard {
             return None;
         }
         let mut fields = line.split_whitespace();
@@ -268,32 +312,14 @@ impl Route {
                     source = ip.to_string();
                     args.extend(["src", &source]);
                 }
-                if gw.is_some() && operation != "del" {
+                if gw.is_some() {
                     args.push("onlink");
                 }
             }
             Self::Unreachable => args.extend(["unreachable", "default", "metric", "65535"]),
         }
-        // A lease can disappear between getifaddrs and RTM_NEWROUTE. Keep
-        // the original source-less and non-onlink fallbacks, checking each.
         args.extend(["table", &table, "proto", PROTOCOL]);
-        if run(&args) {
-            return true;
-        }
-        if operation == "del" {
-            return false;
-        }
-        if let Some(i) = args.iter().position(|arg| *arg == "src") {
-            args.drain(i..i + 2);
-            if run(&args) {
-                return true;
-            }
-        }
-        if let Some(i) = args.iter().position(|arg| *arg == "onlink") {
-            args.remove(i);
-            return run(&args);
-        }
-        false
+        run(&args)
     }
 }
 

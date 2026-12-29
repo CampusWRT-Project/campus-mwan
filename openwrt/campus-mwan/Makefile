@@ -39,7 +39,8 @@ define Package/campus-mwan
   SUBMENU:=Routing and Redirection
   TITLE:=Rust + Aya eBPF clsact Multi-WAN Policy Router
   URL:=https://github.com/CampusWRT-Project/campus-mwan
-  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +ip-full +conntrack
+  DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) \
+    +kmod-sched-core +kmod-sched-bpf +ip-full +tc-full +conntrack
 endef
 
 define Package/campus-mwan/description

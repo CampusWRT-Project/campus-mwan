@@ -23,40 +23,21 @@ pub(super) enum Presence {
 
 pub(super) type Rules = BTreeSet<Rule>;
 
-fn mark_spec(slot: u32) -> String {
-    format!("{:#x}/{MWAN_MARK_MASK:#x}", wan_slot_mark(slot))
+pub(super) fn integer(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse().ok()
+    }
 }
 
-/// ip rule show is in lookup order. The first exact selector wins, including
-/// ties. A competing table need not be eligible for management (e.g. main).
-pub(super) fn mark_conflict(text: &str, slot: u32, table: u32) -> Option<String> {
-    let mark = mark_spec(slot);
-    for line in text.lines() {
-        let mut tokens = line.split_whitespace();
-        let Some(pref) = tokens
-            .next()
-            .and_then(|p| p.strip_suffix(':')?.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pref > WAN_RULE_PREF_BASE + slot {
-            continue;
-        }
-        if tokens.next() != Some("from")
-            || tokens.next() != Some("all")
-            || tokens.next() != Some("fwmark")
-            || tokens.next() != Some(&mark)
-        {
-            continue;
-        }
-        if tokens.next() == Some("lookup")
-            && tokens.next().and_then(|t| t.parse().ok()) == Some(table)
-        {
-            return None;
-        }
-        return Some(format!("mark conflict for table {table}: {}", line.trim()));
-    }
-    None
+pub(super) fn mark(s: &str) -> Option<(u32, u32)> {
+    let (v, m) = s.split_once('/').unwrap_or((s, "0xffffffff"));
+    Some((integer(v)?, integer(m)?))
+}
+
+fn mark_spec(slot: u32) -> String {
+    format!("{:#x}/{MWAN_MARK_MASK:#x}", wan_slot_mark(slot))
 }
 
 /// Delete every observed copy before releasing a table. A presence set
@@ -143,7 +124,9 @@ impl Rule {
             }
             ["from", "all", "fwmark", mark, "lookup", _] => {
                 let slot = pref.checked_sub(WAN_RULE_PREF_BASE)?;
-                if slot >= MAX_WANS as u32 || *mark != mark_spec(slot) {
+                if slot >= MAX_WANS as u32
+                    || self::mark(mark) != Some((wan_slot_mark(slot), MWAN_MARK_MASK))
+                {
                     return None;
                 }
                 Some(Self::Mark(slot, id()?))
@@ -210,16 +193,6 @@ pub(super) fn parse_rules(text: &str) -> Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn first_equal_preference_mark_wins_in_kernel_order() {
-        let own = "1000: from all fwmark 0x4000000/0xfc000000 lookup 1000";
-        let other = "1000: from all fwmark 0x4000000/0xfc000000 lookup 254";
-        assert!(mark_conflict(&format!("{own}\n{other}"), 0, 1000).is_none());
-        assert!(mark_conflict(&format!("{other}\n{own}"), 0, 1000).is_some());
-        assert!(mark_conflict(&other.replace("1000:", "999:"), 0, 1000).is_some());
-        assert!(mark_conflict(&other.replace("1000:", "1001:"), 0, 1000).is_none());
-    }
 
     #[test]
     fn only_recognizes_our_slot_mask_and_nonreserved_table() {

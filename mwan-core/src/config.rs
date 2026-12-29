@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
+
+mod budget;
+pub use budget::check_budget;
 
 use mwan_common::{
     wan_slot_mark, GlobalConfig, PolicyRule, CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_FAILOVER,
@@ -27,19 +30,37 @@ impl ProbeMode {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Ok(match s.to_ascii_lowercase().as_str() {
             "tcp" => ProbeMode::Tcp,
             "icmp" | "ping" => ProbeMode::Icmp,
             "http" => ProbeMode::Http,
             "none" | "off" | "disabled" => ProbeMode::None,
-            _ => ProbeMode::Tcp,
-        }
+            _ => return Err("unknown probe mode".into()),
+        })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub group: String,
+    pub down: u64,
+    pub up: u64,
+    pub ceiling: (u64, u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sentinel {
+    NoContent,
+    Body(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WanConfig {
+    pub capacity: Option<Capacity>,
+    pub sentinel: Option<Sentinel>,
+    pub path_epoch: u32,
+    pub ifindex: Option<u32>,
+    pub resolved: Option<(Option<Ipv4Addr>, Option<Ipv4Addr>)>,
     pub slot: u32,
     pub name: String,
     pub dev: String,
@@ -73,6 +94,7 @@ pub struct ClientPolicyEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedConfig {
+    pub request: Option<String>,
     pub global: GlobalConfig,
     pub manage_routes: bool,
     pub flush_ct_on_fail: bool,
@@ -84,6 +106,7 @@ pub struct LoadedConfig {
 impl Default for LoadedConfig {
     fn default() -> Self {
         Self {
+            request: None,
             global: GlobalConfig::default(),
             manage_routes: true,
             flush_ct_on_fail: false,
@@ -107,10 +130,8 @@ pub fn parse_cidr_host(s: &str) -> Option<(u32, u32)> {
     let trimmed = s.trim();
     if let Some((ip_s, plen_s)) = trimmed.split_once('/') {
         let ip = parse_ipv4_host(ip_s)?;
-        let plen: u32 = plen_s.parse().ok()?;
-        if plen > 32 {
-            return None;
-        }
+        let plen: u32 = number(plen_s, 0, 32).ok()?;
+
         let mask = if plen == 0 {
             0u32
         } else {
@@ -123,12 +144,13 @@ pub fn parse_cidr_host(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-pub fn parse_mode(s: &str) -> u32 {
-    match s.trim().to_ascii_lowercase().as_str() {
+fn parse_mode(s: &str) -> Result<u32, String> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
         "weighted" | "balance" | "balanced" | "lb" => MODE_WEIGHTED,
         "lowest_rtt" | "rtt" | "latency" => MODE_LOWEST_RTT,
-        _ => MODE_FAILOVER,
-    }
+        "failover" => MODE_FAILOVER,
+        _ => return Err("unknown routing mode".into()),
+    })
 }
 
 pub fn mode_name(mode: u32) -> &'static str {
@@ -139,13 +161,14 @@ pub fn mode_name(mode: u32) -> &'static str {
     }
 }
 
-pub fn parse_sticky_mode(s: &str) -> u32 {
-    match s.trim().to_ascii_lowercase().as_str() {
+fn parse_sticky_mode(s: &str) -> Result<u32, String> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
         "none" | "off" | "0" => STICKY_NONE,
         "flow" | "5tuple" => STICKY_FLOW,
         "src" | "client" => STICKY_SRC,
-        _ => STICKY_DST,
-    }
+        "dst" => STICKY_DST,
+        _ => return Err("unknown sticky mode".into()),
+    })
 }
 
 pub fn sticky_name(mode: u32) -> &'static str {
@@ -157,11 +180,85 @@ pub fn sticky_name(mode: u32) -> &'static str {
     }
 }
 
-fn parse_bool(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err("invalid boolean".into()),
+    }
+}
+
+fn number<T: std::str::FromStr + PartialOrd>(s: &str, min: T, max: T) -> Result<T, String> {
+    s.parse::<T>()
+        .ok()
+        .filter(|n| s.bytes().all(|b| b.is_ascii_digit()) && n >= &min && n <= &max)
+        .ok_or("invalid or out-of-range number".into())
+}
+
+fn identifier(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn extension(wans: &mut [WanConfig], parts: &[&str]) -> Result<(), String> {
+    let name = parts.get(1).ok_or("missing WAN")?;
+    let idx = wans
+        .iter()
+        .position(|w| w.name == *name)
+        .ok_or("unresolved WAN")?;
+    match parts {
+        ["capacity", _, group, d, u, gd, gu]
+            if identifier(group) && wans[idx].capacity.is_none() =>
+        {
+            let bps = |s: &str| number(s, 1u64, (1u64 << 53) - 1);
+            let ceiling = (bps(gd)?, bps(gu)?);
+            if wans
+                .iter()
+                .filter_map(|w| w.capacity.as_ref())
+                .any(|c| c.group == *group && c.ceiling != ceiling)
+            {
+                return Err("conflicting group ceilings".into());
+            }
+            wans[idx].capacity = Some(Capacity {
+                group: group.to_string(),
+                down: bps(d)?,
+                up: bps(u)?,
+                ceiling,
+            })
+        }
+        ["service", _, expect]
+            if wans[idx].probe_mode == ProbeMode::Http && wans[idx].sentinel.is_none() =>
+        {
+            let w = &mut wans[idx];
+            let endpoints = w
+                .targets
+                .iter()
+                .filter_map(|t| {
+                    t.strip_prefix("http://")
+                        .unwrap_or(t)
+                        .split(['/', ':'])
+                        .next()
+                })
+                .collect::<HashSet<_>>();
+            if endpoints.len() != 2 || w.targets.len() != 2 {
+                return Err("service requires two independent IPv4 targets".into());
+            }
+            w.sentinel = Some(if *expect == "204" {
+                Sentinel::NoContent
+            } else {
+                Sentinel::Body(
+                    expect
+                        .strip_prefix("200:")
+                        .filter(|body| identifier(body))
+                        .ok_or("invalid service sentinel")?
+                        .into(),
+                )
+            })
+        }
+        _ => return Err("invalid or duplicate WAN extension".into()),
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -185,10 +282,35 @@ pub fn is_safe_iface_name(dev: &str) -> bool {
 }
 
 pub fn valid_table_id(id: u32) -> bool {
-    (100..=65_000).contains(&id) && !(253..=255).contains(&id)
+    (100..=65_000).contains(&id) && !matches!(id, 253..=255 | 1240 | 1241)
+}
+
+fn valid_target(s: &str, mode: ProbeMode) -> bool {
+    let endpoint = if mode == ProbeMode::Http {
+        s.strip_prefix("http://")
+            .unwrap_or(s)
+            .split('/')
+            .next()
+            .unwrap_or("")
+    } else {
+        s
+    };
+    let ip = if let Some((addr, port)) = endpoint.split_once(':') {
+        if number(port, 1u16, u16::MAX).is_err() {
+            return false;
+        }
+        addr
+    } else {
+        endpoint
+    };
+    ip.parse::<Ipv4Addr>().is_ok()
 }
 
 pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
+    if text.len() > 65536 || text.contains('\0') {
+        return Err("invalid or oversized policy".into());
+    }
+    let mut keys = HashSet::new();
     let mut cfg = LoadedConfig::default();
     let mut raw_rules: Vec<RawRule> = Vec::new();
     let mut used_tables: HashSet<u32> = HashSet::new();
@@ -206,27 +328,37 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
         {
             let key = k.trim();
             let val = v.trim();
+            if !keys.insert(if key == "default_mode" { "mode" } else { key }) {
+                return Err("duplicate setting".into());
+            }
             match key {
-                "enabled" => cfg.global.enabled = u32::from(parse_bool(val)),
-                "mode" | "default_mode" => cfg.global.default_mode = parse_mode(val),
-                "sticky_mode" => cfg.global.sticky_mode = parse_sticky_mode(val),
+                "request_id"
+                    if val.len() == 32
+                        && val
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+                {
+                    cfg.request = Some(val.to_owned())
+                }
+                "enabled" => cfg.global.enabled = u32::from(parse_bool(val)?),
+                "mode" | "default_mode" => cfg.global.default_mode = parse_mode(val)?,
+                "sticky_mode" => cfg.global.sticky_mode = parse_sticky_mode(val)?,
                 "sticky_timeout_s" => {
-                    cfg.global.sticky_timeout_s = val.parse::<u32>().unwrap_or(600).min(86_400);
+                    cfg.global.sticky_timeout_s = number(val, 0, 86400)?;
                 }
                 "lan_ip" => {
-                    if let Some(ip) = parse_ipv4_host(val) {
-                        cfg.global.lan_ip_host = ip;
-                    }
+                    cfg.global.lan_ip_host = parse_ipv4_host(val).ok_or("invalid LAN IPv4")?
                 }
                 "lan_mask" => {
-                    if let Some(mask) = parse_ipv4_host(val) {
-                        cfg.global.lan_mask_host = mask;
-                    }
+                    cfg.global.lan_mask_host = parse_ipv4_host(val)
+                        .filter(|m| m.leading_ones() == m.count_ones())
+                        .ok_or("invalid netmask")?
                 }
-                "preserve_mark" => preserve_mark = parse_bool(val),
-                "manage_routes" => cfg.manage_routes = parse_bool(val),
-                "flush_ct_on_fail" => cfg.flush_ct_on_fail = parse_bool(val),
-                _ => {}
+                "family" if matches!(val, "4" | "ipv4") => {}
+                "preserve_mark" => preserve_mark = parse_bool(val)?,
+                "manage_routes" => cfg.manage_routes = parse_bool(val)?,
+                "flush_ct_on_fail" => cfg.flush_ct_on_fail = parse_bool(val)?,
+                _ => return Err("unsupported setting or family (IPv4 only)".into()),
             }
             continue;
         }
@@ -239,16 +371,16 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
         match parts[0] {
             "wan" => {
                 // wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway]
-                if parts.len() < 12 {
+                if !(12..=13).contains(&parts.len()) {
                     return Err(format!(
-                        "line {}: wan directive expects at least 12 fields, got {}",
+                        "line {}: wan directive expects 12 or 13 fields, got {}",
                         line_no + 1,
                         parts.len()
                     ));
                 }
                 if cfg.wans.len() >= MAX_WANS {
                     return Err(format!(
-                        "line {}: maximum of {} WAN interfaces exceeded",
+                        "budget_exceeded: line {}: maximum of {} WAN interfaces exceeded",
                         line_no + 1,
                         MAX_WANS
                     ));
@@ -259,52 +391,55 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 if !is_safe_iface_name(&dev) {
                     return Err(format!("line {}: invalid WAN device", line_no + 1));
                 }
-                if cfg.wans.iter().any(|w| w.name == name) {
+                if !identifier(&name)
+                    || cfg
+                        .wans
+                        .iter()
+                        .any(|w| w.name == name || w.name == dev || w.dev == name)
+                {
                     return Err(format!("line {}: duplicate WAN name", line_no + 1));
                 }
-                let weight = parts[3].parse::<u32>().unwrap_or(1).clamp(1, 100);
-                let metric = parts[4].parse::<u32>().unwrap_or(10 + slot * 10);
-                let req_table_id = parts[5].parse::<u32>().unwrap_or(1000 + slot);
-                if !valid_table_id(req_table_id) {
-                    return Err(format!(
-                        "line {}: reserved or out-of-range routing table ID",
-                        line_no + 1
-                    ));
+                let weight = number(parts[3], 1, 100)?;
+                let metric = number(parts[4], 0, u32::MAX)?;
+                let table_id = number(parts[5], 100, 65000)?;
+                if !valid_table_id(table_id) || !used_tables.insert(table_id) {
+                    return Err("reserved or duplicate table ID".into());
                 }
-                let mut table_id = req_table_id;
-                if used_tables.contains(&table_id) {
-                    let mut cand = 1000 + slot;
-                    while used_tables.contains(&cand) && cand < 65000 {
-                        cand += 1;
-                    }
-                    eprintln!(
-                        "campus-mwan: warning: WAN {} ({}) had duplicate table_id {}; reassigned to {}",
-                        name, dev, req_table_id, cand
-                    );
-                    table_id = cand;
-                }
-                used_tables.insert(table_id);
-                let probe_mode = ProbeMode::parse(parts[6]);
+                let probe_mode = ProbeMode::parse(parts[6])?;
                 let targets: Vec<String> = if parts[7] == "-" {
                     Vec::new()
                 } else {
                     parts[7]
                         .split(',')
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                         .collect()
                 };
-                let interval_ms = parts[8].parse::<u64>().unwrap_or(2000).clamp(200, 60_000);
-                let timeout_ms = parts[9].parse::<u64>().unwrap_or(1000).clamp(100, 15_000);
-                let down_count = parts[10].parse::<u32>().unwrap_or(3).clamp(1, 20);
-                let up_count = parts[11].parse::<u32>().unwrap_or(2).clamp(1, 20);
+                if targets.len() > 16
+                    || targets.iter().any(|t| {
+                        t.len() > 256
+                            || t.is_empty()
+                            || t.contains(char::is_control)
+                            || !valid_target(t, probe_mode)
+                    })
+                {
+                    return Err("invalid probe target".into());
+                }
+                let interval_ms = number(parts[8], 200, 60_000)?;
+                let timeout_ms = number(parts[9], 100, 15_000)?;
+                let down_count = number(parts[10], 1, 20)?;
+                let up_count = number(parts[11], 1, 20)?;
                 let gateway = parts
                     .get(12)
-                    .filter(|&&s| s != "-" && !s.is_empty())
-                    .and_then(|s| s.parse::<Ipv4Addr>().ok());
-
+                    .filter(|s| **s != "-")
+                    .map(|s| s.parse::<Ipv4Addr>().map_err(|_| "invalid gateway"))
+                    .transpose()?;
                 cfg.wans.push(WanConfig {
+                    capacity: None,
+                    sentinel: None,
+                    path_epoch: 0,
+                    ifindex: None,
+                    resolved: None,
                     slot,
                     name,
                     dev,
@@ -322,13 +457,14 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     up_count,
                 });
             }
+            "service" | "capacity" => extension(&mut cfg.wans, &parts)?,
             "lpm" | "cidr" | "client" => {
                 // lpm <cidr> <pin|mode> <target> [fallback]
                 // client <ipv4> <pin|mode> <target> [fallback]
                 if !(4..=5).contains(&parts.len()) {
                     return Err(format!("line {}: invalid policy rule", line_no + 1));
                 }
-                let fallback = parts.get(4).map(|s| u32::from(parse_bool(s))).unwrap_or(1);
+                let fallback = u32::from(parse_bool(parts.get(4).unwrap_or(&"1"))?);
                 raw_rules.push(RawRule {
                     is_lpm: parts[0] != "client",
                     selector: parts[1].to_string(),
@@ -337,7 +473,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     fallback,
                 });
             }
-            _ => {}
+            _ => return Err("unknown policy directive".into()),
         }
     }
 
@@ -351,13 +487,23 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     let mut name_to_slot: HashMap<String, u32> = HashMap::new();
     for w in &cfg.wans {
         name_to_slot.insert(w.name.clone(), w.slot);
-        // An explicit WAN name always wins over a device alias.
+
         name_to_slot.entry(w.dev.clone()).or_insert(w.slot);
     }
 
     for rr in raw_rules {
         let rule = match rr.action_kind.as_str() {
             "pin" => {
+                if cfg.wans.iter().filter(|w| w.dev == rr.target).count() > 1
+                    || (rr.fallback == 0 && !cfg.manage_routes)
+                {
+                    return Err("ambiguous or externally managed strict pin".into());
+                }
+                if let (Some(a), Ok(b)) = (name_to_slot.get(&rr.target), rr.target.parse::<u32>()) {
+                    if *a != b && (b as usize) < cfg.wans.len() {
+                        return Err("ambiguous numeric alias".into());
+                    }
+                }
                 let slot = name_to_slot.get(&rr.target).copied().or_else(|| {
                     rr.target
                         .parse::<u32>()
@@ -380,7 +526,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
             "mode" => PolicyRule {
                 action: RULE_ACTION_MODE,
                 wan_idx: 0,
-                mode: parse_mode(&rr.target),
+                mode: parse_mode(&rr.target)?,
                 fallback: 1,
             },
             _ => return Err(format!("invalid policy action '{}'", rr.action_kind)),
@@ -392,6 +538,13 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
             }
             let (net_host, prefix_len) = parse_cidr_host(&rr.selector)
                 .ok_or_else(|| format!("invalid CIDR selector '{}'", rr.selector))?;
+            if cfg
+                .lpm_rules
+                .iter()
+                .any(|r| r.net_host == net_host && r.prefix_len == prefix_len)
+            {
+                return Err("duplicate CIDR".into());
+            }
             cfg.lpm_rules.push(LpmPolicyEntry {
                 net_host,
                 prefix_len,
@@ -404,15 +557,23 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
             }
             let ip_host = parse_ipv4_host(&rr.selector)
                 .ok_or_else(|| format!("invalid client selector '{}'", rr.selector))?;
+            if cfg.client_rules.iter().any(|r| r.ip_host == ip_host) {
+                return Err("duplicate client".into());
+            }
             cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
         }
     }
 
+    if cfg.wans.is_empty() {
+        return Err("empty WAN plan".into());
+    }
     Ok(cfg)
 }
 
 pub fn load_config_file(path: &Path) -> Result<LoadedConfig, String> {
-    let text = fs::read_to_string(path)
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(65537).read_to_string(&mut text))
         .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
     parse_config_str(&text)
 }
@@ -497,11 +658,13 @@ wan wan2 eth2 1 20 1001 icmp 114.114.114.114 2000 1000 2 2 -
                 1000 + i
             ));
         }
-        assert!(parse_config_str(&text).is_err());
+        assert!(parse_config_str(&text)
+            .unwrap_err()
+            .starts_with("budget_exceeded"));
     }
 
     #[test]
-    fn deduplicates_conflicting_table_ids_across_multiple_wans() {
+    fn rejects_conflicting_table_ids_across_multiple_wans() {
         let sample = "\
 enabled=1
 mode=weighted
@@ -511,19 +674,12 @@ wan wan2 eth2 1 20 1001 tcp 223.5.5.5:53 2000 1000 3 2 -
 wan wan3 eth3 1 30 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
 wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
 ";
-        let cfg = parse_config_str(sample).expect("parse should succeed");
-        assert_eq!(cfg.wans.len(), 4);
-        assert_eq!(cfg.wans[0].table_id, 1000);
-        assert_eq!(cfg.wans[1].table_id, 1001);
-        assert_eq!(cfg.wans[2].table_id, 1002);
-        assert_eq!(cfg.wans[3].table_id, 1003);
-        assert_eq!(cfg.wans[2].fwmark, 0x0c00_0000);
-        assert_eq!(cfg.wans[3].fwmark, 0x1000_0000);
+        assert!(parse_config_str(sample).unwrap_err().contains("duplicate"));
     }
 
     #[test]
     fn rejects_reserved_tables_and_invalid_devices() {
-        for table in [99, 253, 254, 255, 65001] {
+        for table in [99, 253, 254, 255, 1240, 1241, 65001] {
             assert!(
                 parse_config_str(&format!("wan w eth1 1 10 {table} none - 1000 500 3 2 -"))
                     .is_err()
@@ -550,7 +706,15 @@ wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
             assert_eq!(cfg.client_rules[0].rule.fallback, 0);
         }
         for (rule, limit) in [(pin, 256), ("lpm 10.0.0.0/8 pin backup 0\n", 1024)] {
-            let full = format!("{backup}{}", rule.repeat(limit));
+            let mut full = backup.to_owned();
+            for i in 0..limit {
+                full.push_str(&format!(
+                    "{} 10.0.{}.{} pin backup 0\n",
+                    if limit == 256 { "client" } else { "lpm" },
+                    i / 256,
+                    i % 256
+                ));
+            }
             assert!(parse_config_str(&full).is_ok());
             assert!(parse_config_str(&format!("{full}{rule}"))
                 .unwrap_err()
@@ -559,13 +723,53 @@ wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
     }
 
     #[test]
-    fn preserves_http_queries_and_prefers_explicit_wan_names() {
+    fn preserves_http_queries_and_rejects_alias_conflicts() {
         let sample = "wan uplink eth0 1 10 1000 http http://192.0.2.1/check?a=1 1000 500 3 2 -\n\
                       wan backup uplink 1 20 1001 none - 1000 500 3 2 -\n\
                       client 192.0.2.3 pin uplink";
-        let cfg = parse_config_str(sample).unwrap();
+        assert!(parse_config_str(sample).is_err());
+        let cfg = parse_config_str(&sample.replace("backup uplink", "backup eth2")).unwrap();
         assert_eq!(cfg.wans[0].targets[0], "http://192.0.2.1/check?a=1");
         assert_eq!(cfg.client_rules[0].rule.wan_idx, 0);
         assert!(parse_config_str(&sample.replace("wan backup", "wan uplink")).is_err());
+    }
+
+    #[test]
+    fn strict_policy_rejections() {
+        let base = "wan p eth1 1 10 1000 none - 2000 1000 3 2 -\n";
+        for bad in [
+            "mode=typo",
+            "sticky_mode=bad",
+            "enabled=2",
+            "family=dual",
+            "client 2001:db8::1 pin p 0",
+            "client 10.0.0.1 mode typo",
+            "client 10.0.0.1 pin missing 0",
+            "lpm 10.0.1.1/24 pin p\nlpm 10.0.1.2/24 pin p",
+            "wan y eth2 1 1 1000 none - 2000 1000 3 2",
+        ] {
+            assert!(parse_config_str(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
+        for invalid in ["abc", "0", "101", "-1", "4294967296"] {
+            assert!(parse_config_str(&base.replace(" 1 10", &format!(" {invalid} 10"))).is_err());
+        }
+    }
+
+    #[test]
+    fn service_and_capacity_require_complete_consistent_metadata() {
+        let base = "wan a eth1 1 10 1000 http 192.0.2.1,192.0.2.2 1000 500 3 2\nwan b eth2 1 20 1001 none - 1000 500 3 2\n";
+        let plan = format!(
+            "{base}capacity a shared 12500000 2500000 12500000 2500000\nservice a 200:alive\n"
+        );
+        assert!(parse_config_str(&plan).is_ok());
+        for invalid in [
+            "capacity b shared 6250000 1250000 999 2500000",
+            "capacity b group 0 1 1 1",
+            "service b 204",
+            "service a 302",
+        ] {
+            assert!(parse_config_str(&format!("{plan}{invalid}")).is_err());
+        }
+        assert!(parse_config_str(&plan.replace("192.0.2.2", "192.0.2.1")).is_err());
     }
 }

@@ -5,7 +5,7 @@
 # identical subnet 10.9.212.0/24 & gateway 10.9.212.254) and proves:
 # 1) ARP isolation sysctls (arp_ignore=1, arp_announce=2, arp_filter=1) & per-WAN from-IP rules
 # 2) Late DHCP gateway convergence (no broken gateway-less route on macvlan; 2s fast sync recovers)
-# 3) Duplicate table_id auto-deduplication across 4 WANs
+# 3) Duplicate table_id rejection and explicit allocation across 4 WANs
 # 4) Uniform 4-way flow distribution across ALL 4 macvlan IPs + real NIC RX/TX byte telemetry
 # 5) Clean SIGTERM teardown of all 4 fwmark + source-IP rules and routing tables.
 set -euo pipefail
@@ -30,7 +30,7 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 MWAN_PID=""
 SRV_PID=""
-TMP_DIR="$(mktemp -d /tmp/campus-mwan-4wan-e2e.XXXXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}"/campus-mwan-4wan-e2e.XXXXXXXX)"
 created_namespaces=()
 # Keep local test requests inside the namespace, even on hosts with a proxy.
 export NO_PROXY='*' no_proxy='*'
@@ -135,7 +135,7 @@ ip netns exec ns_m4_isp python3 "$TMP_DIR/srv.py" &
 SRV_PID=$!
 sleep 0.4
 
-# Intentionally pass duplicate table_id=1000 on md_w2 and md_m2 to verify auto-deduplication!
+# Intentionally pass duplicate table_id=1000 on md_w2 and md_m2 to verify rejection before startup.
 cat > "$TMP_DIR/policy.conf" <<'EOF'
 enabled=1
 mode=weighted
@@ -153,6 +153,12 @@ wan md_w2 mdw2 1 120 1000 tcp 203.0.113.88:8080 400 250 3 2 -
 wan md_m2 mdm2 1 130 1000 tcp 203.0.113.88:8080 400 250 3 2 -
 EOF
 
+if "$MWAN_BIN" --check-policy --config "$TMP_DIR/policy.conf"; then
+    fail "duplicate table admitted"
+    exit 1
+fi
+pass "duplicate table rejected before setup"
+sed -i 's/120 1000 tcp/120 1002 tcp/;s/130 1000 tcp/130 1003 tcp/' "$TMP_DIR/policy.conf"
 echo "=== Starting mwan-core with 4 same-subnet macvlans (mdm2 gateway delayed) ==="
 ip netns exec ns_m4_rtr "$MWAN_BIN" \
     --ebpf "$MWAN_EBPF" \
@@ -185,7 +191,7 @@ echo "=== Simulating late DHCP gateway on mdm2 ==="
 ip -n ns_m4_rtr route add default via 10.9.212.254 dev mdm2 metric 130
 sleep 3.5
 
-# 4. Verify all 4 routing tables (1000..1003 deduplicated), fwmark rules, and from-IP rules
+# 4. Verify all 4 routing tables (1000..1003 explicit), fwmark rules, and from-IP rules
 R_OK=1
 for i in "${!DEVS[@]}"; do
     tbl=$((1000 + i))
@@ -210,7 +216,7 @@ for i in "${!DEVS[@]}"; do
     fi
 done
 if [ "$R_OK" -eq 1 ]; then
-    pass "All 4 deduplicated tables (T1000..T1003), connected routes, fwmark & from-IP rules verified"
+    pass "All 4 explicit tables (T1000..T1003), connected routes, fwmark & from-IP rules verified"
 else
     fail "Routing table or ip rule check failed"
     ip -n ns_m4_rtr rule show

@@ -14,6 +14,8 @@ MWAN_DIR="/tmp/campus-mwan"
 MWAN_SUSPEND_FILE="${MWAN_SUSPEND_FILE:-/tmp/campus-mwan/suspended}"
 MWAN_POLICY="${MWAN_DIR}/policy.conf"
 MWAN_STATS="${MWAN_DIR}/mwan_stats.json"
+CAMPUSWRT_BUDGET_FILE="${CAMPUSWRT_BUDGET_FILE:-/tmp/campuswrt/budget.json}"
+CAMPUSWRT_LOCK_DIR="${CAMPUSWRT_LOCK_DIR:-/var/lock}"
 
 _is_valid_ipv4() {
 	local ip="$1" o o1 o2 o3 o4
@@ -86,11 +88,20 @@ _is_valid_cidr() {
 	esac
 }
 
-_sanitize_uint() {
-	local val="$1" def="${2:-0}"
+_mwan_uints() {
+	local val
+	for val in "$@"; do
+		case "$val" in ""|*[!0-9]*) return 1 ;; esac
+	done
+}
+
+_mwan_bool() {
+	local val
+	config_get val "$2" "$3" "$4"
 	case "$val" in
-		""|*[!0-9]*) printf '%s' "$def" ;;
-		*) printf '%s' "$val" ;;
+		1|on|true|yes|enabled) export "$1=1" ;;
+		0|off|false|no|disabled) export "$1=0" ;;
+		*) MWAN_POLICY_ERROR=1; return 1 ;;
 	esac
 }
 
@@ -103,14 +114,14 @@ _write_wan_entry() {
 	local en dev weight metric table_id probe_mode targets interval_ms timeout_ms down_count up_count gw
 
 	MWAN_NAMES="$MWAN_NAMES $cfg"
-	config_get_bool en "$cfg" enabled 1
+	_mwan_bool en "$cfg" enabled 1 || return 1
 	[ "$en" = "1" ] || return 0
 
 	config_get dev "$cfg" device ""
 	if [ -z "$dev" ]; then
 		network_get_device dev "$cfg"
 	fi
-	[ -n "$dev" ] || return 0
+	[ -n "$dev" ] || { MWAN_POLICY_ERROR=1; return 1; }
 	if ! _sanitize_iface "$dev" >/dev/null; then
 		logger -t campusmwan "Invalid device in WAN section $cfg"
 		MWAN_POLICY_ERROR=1
@@ -129,13 +140,19 @@ _write_wan_entry() {
 	config_get gw "$cfg" gateway ""
 
 	# Only explicit gateways are fixed. The daemon refreshes DHCP routes on each pass.
-	if ! _is_valid_ipv4 "$gw"; then
+	if [ -z "$gw" ]; then
 		gw="-"
+	elif ! _is_valid_ipv4 "$gw"; then
+		MWAN_POLICY_ERROR=1
+		return 1
 	fi
+	_mwan_uints "$weight" "$metric" "$table_id" "$interval_ms" "$timeout_ms" "$down_count" "$up_count" || {
+		MWAN_POLICY_ERROR=1; return 1
+	}
 
 	case "$probe_mode" in
-		tcp|icmp|http|none) ;;
-		*) probe_mode="tcp" ;;
+		tcp|icmp|ping|http|none|disabled|off) ;;
+		*) MWAN_POLICY_ERROR=1; return 1 ;;
 	esac
 	# Keep URL query delimiters intact. Reject embedded policy separators.
 	targets="$(printf '%s' "$targets" | tr -d ' \t')"
@@ -143,32 +160,54 @@ _write_wan_entry() {
 		"") targets="-" ;;
 		*[[:space:]#]*) MWAN_POLICY_ERROR=1; return 1 ;;
 	esac
-	if [ "$MWAN_WAN_IDX" -ge 24 ] || ! [ "$table_id" -ge 100 ] ||
+	if [ "$MWAN_WAN_IDX" -ge 24 ]; then
+		logger -t campusmwan "budget_exceeded: more than 24 WANs at $cfg"
+		MWAN_POLICY_ERROR=1
+		return 1
+	fi
+	if ! [ "$table_id" -ge 100 ] ||
 	   ! [ "$table_id" -le 65000 ] ||
+	   [ "$table_id" -eq 1240 ] || [ "$table_id" -eq 1241 ] ||
 	   { [ "$table_id" -ge 253 ] && [ "$table_id" -le 255 ]; }; then
-		logger -t campusmwan "Invalid routing table or too many WANs at $cfg"
+		logger -t campusmwan "Invalid routing table at $cfg"
 		MWAN_POLICY_ERROR=1
 		return 1
 	fi
 
 	local name
 	name="$(_sanitize_token "$cfg")"
-	[ -n "$name" ] || name="wan${MWAN_WAN_IDX}"
+	[ -n "$name" ] && [ "$name" = "$cfg" ] || { MWAN_POLICY_ERROR=1; return 1; }
 
 	printf 'wan %s %s %s %s %s %s %s %s %s %s %s %s\n' \
 		"$name" \
 		"$dev" \
-		"$(_sanitize_uint "$weight" 1)" \
-		"$(_sanitize_uint "$metric" 10)" \
-		"$(_sanitize_uint "$table_id" $((1000 + MWAN_WAN_IDX)))" \
+		"$weight" \
+		"$metric" \
+		"$table_id" \
 		"$probe_mode" \
 		"$targets" \
-		"$(_sanitize_uint "$interval_ms" 2000)" \
-		"$(_sanitize_uint "$timeout_ms" 1000)" \
-		"$(_sanitize_uint "$down_count" 3)" \
-		"$(_sanitize_uint "$up_count" 2)" \
+		"$interval_ms" \
+		"$timeout_ms" \
+		"$down_count" \
+		"$up_count" \
 		"$gw" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
 
+	local service group dl ul gd gu
+	config_get service "$cfg" service_expect ""
+	config_get group "$cfg" group_id ""
+	config_get dl "$cfg" dl_Bps ""
+	config_get ul "$cfg" ul_Bps ""
+	config_get gd "$cfg" group_dl_Bps ""
+	config_get gu "$cfg" group_ul_Bps ""
+	if [ -n "$service" ]; then
+		case "$service" in *[!A-Za-z0-9._:-]*) MWAN_POLICY_ERROR=1; return 1 ;; esac
+		printf 'service %s %s\n' "$name" "$service" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
+	fi
+	if [ -n "$group$dl$ul$gd$gu" ]; then
+		case "$group" in ""|*[!A-Za-z0-9._-]*) MWAN_POLICY_ERROR=1; return 1 ;; esac
+		_mwan_uints "$dl" "$ul" "$gd" "$gu" || { MWAN_POLICY_ERROR=1; return 1; }
+		printf 'capacity %s %s %s %s %s %s\n' "$name" "$group" "$dl" "$ul" "$gd" "$gu" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
+	fi
 	MWAN_ACTIVE="$MWAN_ACTIVE $name"
 	MWAN_DEVICES="$MWAN_DEVICES $dev"
 	MWAN_WAN_IDX=$((MWAN_WAN_IDX + 1))
@@ -193,14 +232,17 @@ _write_policy_rule() {
 	local cfg="$1"
 	local en rtype match_val action target fallback
 
-	config_get_bool en "$cfg" enabled 1
+	_mwan_bool en "$cfg" enabled 1 || return 1
 	[ "$en" = "1" ] || return 0
 
+	local family
+	config_get family "$cfg" family "ipv4"
+	case "$family" in 4|ipv4) ;; *) _mwan_rule_error "$cfg" "IPv4 only"; return 1 ;; esac
 	config_get rtype "$cfg" type "lpm"
 	config_get match_val "$cfg" match ""
 	config_get action "$cfg" action "pin"
 	config_get target "$cfg" target ""
-	config_get_bool fallback "$cfg" fallback 1
+	_mwan_bool fallback "$cfg" fallback 1 || return 1
 
 	if [ -z "$target" ] || [ "$target" != "$(_sanitize_token "$target")" ]; then
 		_mwan_rule_error "$cfg" "invalid target"
@@ -211,7 +253,10 @@ _write_policy_rule() {
 			_mwan_rule_error "$cfg" "unresolved WAN pin target $target"
 			return 1
 		} ;;
-		mode) ;;
+		mode) case "$target" in
+			failover|weighted|lowest_rtt|balance|balanced|lb|rtt|latency) ;;
+			*) _mwan_rule_error "$cfg" "invalid mode"; return 1 ;;
+		esac ;;
 		*) _mwan_rule_error "$cfg" "invalid action"; return 1 ;;
 	esac
 	case "$rtype" in
@@ -247,23 +292,24 @@ mwan_generate_policy() (
 	local lan_ip lan_mask lan_subnet prefix
 
 	config_load campusmwan || return 1
-	config_get_bool enabled main enabled 0
+	_mwan_bool enabled main enabled 0 || return 1
 	config_get mode main mode "failover"
 	config_get sticky_mode main sticky_mode "dst"
 	config_get sticky_timeout_s main sticky_timeout_s "600"
-	config_get_bool preserve_mark main preserve_mark 0
-	config_get_bool manage_routes main manage_routes 1
-	config_get_bool flush_ct_on_fail main flush_ct_on_fail 0
+	_mwan_bool preserve_mark main preserve_mark 0 || return 1
+	_mwan_bool manage_routes main manage_routes 1 || return 1
+	_mwan_bool flush_ct_on_fail main flush_ct_on_fail 0 || return 1
 
 	case "$mode" in
 		failover|weighted|lowest_rtt) ;;
-		*) mode="failover" ;;
+		*) return 1 ;;
 	esac
 	case "$sticky_mode" in
 		none|flow|dst|src) ;;
-		*) sticky_mode="dst" ;;
+		*) return 1 ;;
 	esac
 
+	_mwan_uints "$sticky_timeout_s" || return 1
 	network_flush_cache
 	network_get_ipaddr lan_ip lan
 	[ -n "$lan_ip" ] || lan_ip="$(uci -q get network.lan.ipaddr | cut -d/ -f1)"
@@ -276,28 +322,33 @@ mwan_generate_policy() (
 		lan_mask="$(_prefix_to_mask "$prefix" 2>/dev/null || echo "255.255.255.0")"
 	fi
 
+	_is_valid_ipv4 "$lan_ip" && _is_valid_ipv4 "$lan_mask" || return 1
 	_mwan_private_dir || return 1
 	umask 077
 	MWAN_POLICY_TMP="$(mktemp "$MWAN_POLICY.XXXXXX")" || return 1
 	trap 'rm -f "$MWAN_POLICY_TMP"' EXIT
 	MWAN_POLICY_ERROR=0
 	{
-		printf 'enabled=%s\n' "$(_sanitize_uint "$enabled" 0)"
+		printf 'request_id=%s\n' "$MWAN_REQUEST"
+		printf 'enabled=%s\n' "$enabled"
 		printf 'mode=%s\n' "$mode"
 		printf 'sticky_mode=%s\n' "$sticky_mode"
-		printf 'sticky_timeout_s=%s\n' "$(_sanitize_uint "$sticky_timeout_s" 600)"
+		printf 'sticky_timeout_s=%s\n' "$sticky_timeout_s"
 		printf 'lan_ip=%s\n' "$(_sanitize_token "$lan_ip")"
 		printf 'lan_mask=%s\n' "$(_sanitize_token "$lan_mask")"
-		printf 'preserve_mark=%s\n' "$(_sanitize_uint "$preserve_mark" 0)"
-		printf 'manage_routes=%s\n' "$(_sanitize_uint "$manage_routes" 1)"
-		printf 'flush_ct_on_fail=%s\n' "$(_sanitize_uint "$flush_ct_on_fail" 0)"
+		printf 'preserve_mark=%s\n' "$preserve_mark"
+		printf 'manage_routes=%s\n' "$manage_routes"
+		printf 'flush_ct_on_fail=%s\n' "$flush_ct_on_fail"
 	} > "$MWAN_POLICY_TMP" || return 1
 
 	MWAN_NAMES="" MWAN_ACTIVE="" MWAN_DEVICES=""
 	MWAN_WAN_IDX=0 MWAN_CLIENTS=0 MWAN_CIDRS=0
 	config_foreach _write_wan_entry interface
 	config_foreach _write_policy_rule rule
-	[ "$MWAN_POLICY_ERROR" = 0 ] || return 1
+	[ "$MWAN_POLICY_ERROR" = 0 ] && [ "$MWAN_WAN_IDX" -gt 0 ] || return 1
+	# Use the daemon's boot-bound limits.mwan_lines check before replacing policy.
+	export CAMPUSWRT_BUDGET_FILE
+	"$MWAN_BIN" --check-policy --config "$MWAN_POLICY_TMP" >/dev/null || return 1
 	mv -f "$MWAN_POLICY_TMP" "$MWAN_POLICY" || return 1
 	trap - EXIT
 )
@@ -308,26 +359,44 @@ _mwan_attachment() {
 	printf '%s %s\n' "$1" "$ifindex"
 }
 
+_mwan_request() {
+	MWAN_REQUEST="$(hexdump -n 16 -e '16/1 "%02x"' /dev/urandom)" || return 1
+	[ "${#MWAN_REQUEST}" = 32 ]
+}
+
+_mwan_wait() {
+	local n=0
+	while [ "$n" -lt 30 ]; do
+		"$MWAN_BIN" --check-receipt "$MWAN_REQUEST" && return 0
+		sleep 1
+		n=$((n + 1))
+	done
+	logger -t campusmwan "Policy pending or rejected, no verified receipt"
+	return 1
+}
+
 start_service() {
 	if [ "$MWAN_RELOADING" = 1 ]; then
-		[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
+		[ ! -f "$MWAN_SUSPEND_FILE" ] || return 1
 	else
 		_mwan_private_dir || return 1
 		rm -f "$MWAN_SUSPEND_FILE" || return 1
 	fi
 	config_load campusmwan || return 1
 	local enabled iface
-	config_get_bool enabled main enabled 0
+	_mwan_bool enabled main enabled 0 || return 1
 	[ "$enabled" = "1" ] || return 0
 	[ -x "$MWAN_BIN" ] && [ -s "$MWAN_EBPF" ] || return 1
 
 	config_get iface main iface "br-lan"
 	iface="$(_sanitize_iface "$iface")" || return 1
 
+	[ "$MWAN_RELOADING" = 1 ] || _mwan_request || return 1
 	mwan_generate_policy || return 1
 	_mwan_attachment "$iface" > "${MWAN_DIR}/active_iface" || return 1
 
 	procd_open_instance "mwan"
+	procd_set_param env "CAMPUSWRT_BUDGET_FILE=$CAMPUSWRT_BUDGET_FILE" "CAMPUSWRT_LOCK_DIR=$CAMPUSWRT_LOCK_DIR"
 	procd_set_param command "$MWAN_BIN" \
 		--ebpf "$MWAN_EBPF" \
 		--iface "$iface" \
@@ -359,31 +428,33 @@ service_stopped() {
 }
 
 reload_service() {
-	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
-	local MWAN_RELOADING=1
+	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 1
+	local MWAN_RELOADING=1 MWAN_REQUEST
+	_mwan_request || return 1
 	config_load campusmwan || return 1
 	local enabled iface prev_iface
-	config_get_bool enabled main enabled 0
+	_mwan_bool enabled main enabled 0 || return 1
 	if [ "$enabled" != "1" ]; then
-		stop
+		stop && ! procd_running campusmwan mwan
 		return $?
 	fi
 	config_get iface main iface "br-lan"
 	iface="$(_sanitize_iface "$iface")" || return 1
 	_mwan_private_dir || return 1
 	if ! procd_running campusmwan mwan; then
-		start
+		start && _mwan_wait
 		return $?
 	fi
 	# Validate before a restart could tear down the last accepted generation.
 	mwan_generate_policy || return 1
-	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 0
+	[ ! -f "$MWAN_SUSPEND_FILE" ] || return 1
 	prev_iface="$(cat "${MWAN_DIR}/active_iface" 2>/dev/null || true)"
 	if [ "$prev_iface" != "$(_mwan_attachment "$iface")" ]; then
-		restart
+		restart && _mwan_wait
 		return $?
 	fi
-	procd_send_signal campusmwan mwan HUP || restart
+	procd_send_signal campusmwan mwan HUP || return 1
+	_mwan_wait
 }
 
 service_triggers() {
