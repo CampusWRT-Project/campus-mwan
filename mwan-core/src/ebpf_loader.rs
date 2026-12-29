@@ -13,13 +13,13 @@ use mwan_common::{
 };
 
 use crate::config::LoadedConfig;
+use crate::prober::LinkState;
 
 pub struct MwanEbpfEngine {
     bpf: Ebpf,
     iface: String,
-    active_client_keys: HashSet<u32>,
-    active_lpm_keys: HashSet<(u32, u32)>,
     last_mode: Option<u32>,
+    slot_devices: Vec<(String, String)>,
     last_sticky_mode: Option<u32>,
     wan_cache: [WanState; MAX_WANS],
     wan_count: u32,
@@ -46,7 +46,11 @@ impl MwanEbpfEngine {
         drop(loader);
         drop(bytes);
 
-        let _ = tc::qdisc_add_clsact(iface);
+        if let Err(e) = tc::qdisc_add_clsact(iface) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                eprintln!("campus-mwan: clsact setup on {iface} failed: {e}, trying attach");
+            }
+        }
 
         {
             let prog: &mut SchedClassifier = bpf
@@ -63,9 +67,8 @@ impl MwanEbpfEngine {
         let mut engine = Self {
             bpf,
             iface: iface.to_string(),
-            active_client_keys: HashSet::new(),
-            active_lpm_keys: HashSet::new(),
             last_mode: None,
+            slot_devices: Vec::new(),
             last_sticky_mode: None,
             wan_cache: [WanState::default(); MAX_WANS],
             wan_count: 0,
@@ -74,16 +77,23 @@ impl MwanEbpfEngine {
         Ok(engine)
     }
 
-    /// Hot-updates GLOBAL_CFG, WAN_TABLE, CLIENT_POLICY, and POLICY_LPM with zero packet drops.
+    /// Hot-updates GLOBAL_CFG, WAN_TABLE, CLIENT_POLICY, and POLICY_LPM in place. The caller restores the previous policy on failure.
     pub fn apply_config(
         &mut self,
         cfg: &LoadedConfig,
         health_snapshot: &[(bool, u32)],
     ) -> Result<(), String> {
-        let mode_changed = self.last_mode.map_or(false, |m| m != cfg.global.default_mode)
+        let mode_changed = self.last_mode.is_some_and(|m| m != cfg.global.default_mode)
             || self
                 .last_sticky_mode
-                .map_or(false, |m| m != cfg.global.sticky_mode);
+                .is_some_and(|m| m != cfg.global.sticky_mode);
+
+        let devices: Vec<_> = cfg
+            .wans
+            .iter()
+            .map(|w| (w.name.clone(), w.dev.clone()))
+            .collect();
+        let slots_changed = self.last_mode.is_some() && self.slot_devices != devices;
 
         // 1. Update WAN_TABLE first so GLOBAL_CFG.wan_count always points to initialized slots
         {
@@ -94,7 +104,7 @@ impl MwanEbpfEngine {
                 .try_into()
                 .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
 
-            for slot in 0..MAX_WANS {
+            for (slot, cached) in self.wan_cache.iter_mut().enumerate() {
                 let state = if let Some(w) = cfg.wans.get(slot) {
                     let (up, rtt_us) = health_snapshot.get(slot).copied().unwrap_or((true, 0));
                     WanState {
@@ -110,9 +120,9 @@ impl MwanEbpfEngine {
                 } else {
                     WanState::default()
                 };
-                self.wan_cache[slot] = state;
                 wmap.set(slot as u32, state, 0)
                     .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
+                *cached = state;
             }
             self.wan_count = cfg.global.wan_count;
         }
@@ -128,14 +138,21 @@ impl MwanEbpfEngine {
                 .map_err(|e| format!("CLIENT_POLICY cast failed: {e}"))?;
 
             let new_keys: HashSet<u32> = cfg.client_rules.iter().map(|r| r.ip_host).collect();
-            for stale in self.active_client_keys.difference(&new_keys) {
-                let _ = cmap.remove(stale);
+            // Read actual keys so rollback also removes inserts from a partially applied reload.
+            let existing = cmap
+                .keys()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("CLIENT_POLICY keys failed: {e}"))?;
+            for key in existing {
+                if !new_keys.contains(&key) {
+                    cmap.remove(&key)
+                        .map_err(|e| format!("CLIENT_POLICY remove failed: {e}"))?;
+                }
             }
             for entry in &cfg.client_rules {
                 cmap.insert(entry.ip_host, entry.rule, 0)
                     .map_err(|e| format!("CLIENT_POLICY insert failed: {e}"))?;
             }
-            self.active_client_keys = new_keys;
         }
 
         // 3. Sync POLICY_LPM
@@ -151,16 +168,21 @@ impl MwanEbpfEngine {
             for entry in &cfg.lpm_rules {
                 new_keys.insert((entry.prefix_len, ipv4_to_lpm_key(entry.net_host)));
             }
-            for &(plen, net_be) in self.active_lpm_keys.difference(&new_keys) {
-                let key = LpmKey::new(plen, net_be);
-                let _ = lmap.remove(&key);
+            let existing = lmap
+                .keys()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("POLICY_LPM keys failed: {e}"))?;
+            for key in existing {
+                if !new_keys.contains(&(key.prefix_len(), key.data())) {
+                    lmap.remove(&key)
+                        .map_err(|e| format!("POLICY_LPM remove failed: {e}"))?;
+                }
             }
             for entry in &cfg.lpm_rules {
                 let key = LpmKey::new(entry.prefix_len, ipv4_to_lpm_key(entry.net_host));
                 lmap.insert(&key, entry.rule, 0)
                     .map_err(|e| format!("POLICY_LPM insert {} failed: {e}", entry.cidr_str))?;
             }
-            self.active_lpm_keys = new_keys;
         }
 
         // 4. Update GLOBAL_CFG (stamp rule-presence bits so eBPF skips empty maps on hot path)
@@ -183,9 +205,10 @@ impl MwanEbpfEngine {
                 .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
         }
 
-        if mode_changed {
+        if mode_changed || slots_changed {
             self.flush_sticky();
         }
+        self.slot_devices = devices;
         self.last_mode = Some(cfg.global.default_mode);
         self.last_sticky_mode = Some(cfg.global.sticky_mode);
         Ok(())
@@ -205,8 +228,13 @@ impl MwanEbpfEngine {
         Ok(())
     }
 
-    /// Sub-millisecond single-slot health and RTT update into kernel `WAN_TABLE` and `WAN_SCHED`.
-    pub fn update_wan_health(&mut self, slot: u32, up: bool, rtt_us: u32) -> Result<(), String> {
+    /// Single-slot health and RTT update into kernel `WAN_TABLE` and `WAN_SCHED`.
+    pub fn update_wan_health(
+        &mut self,
+        slot: u32,
+        state: LinkState,
+        rtt_us: u32,
+    ) -> Result<(), String> {
         if slot >= MAX_WANS as u32 {
             return Err(format!("invalid WAN slot {slot}"));
         }
@@ -218,11 +246,11 @@ impl MwanEbpfEngine {
                 .try_into()
                 .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
             let mut cur = self.wan_cache[slot as usize];
-            cur.up = u32::from(up);
+            cur.up = u32::from(state.is_up());
             cur.rtt_us = rtt_us;
-            self.wan_cache[slot as usize] = cur;
             wmap.set(slot, cur, 0)
                 .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
+            self.wan_cache[slot as usize] = cur;
         }
         self.push_schedule()
     }
@@ -231,9 +259,17 @@ impl MwanEbpfEngine {
     pub fn flush_sticky(&mut self) {
         if let Some(raw) = self.bpf.map_mut("STICKY_FLOW") {
             if let Ok(mut hm) = BpfHashMap::<_, u32, StickyEntry>::try_from(raw) {
-                let keys: Vec<u32> = hm.keys().flatten().collect();
-                for k in keys {
-                    let _ = hm.remove(&k);
+                // Concurrent LRU eviction can restart iteration, so bound the snapshot by map capacity.
+                let keys: Vec<_> = hm.keys().take(16_384).collect();
+                let failures = keys
+                    .into_iter()
+                    .filter(|k| match k {
+                        Ok(key) => hm.remove(key).is_err(),
+                        Err(_) => true,
+                    })
+                    .count();
+                if failures > 0 {
+                    eprintln!("campus-mwan: {failures} sticky keys changed or failed during flush");
                 }
             }
         }

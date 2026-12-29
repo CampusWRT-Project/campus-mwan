@@ -17,8 +17,8 @@ pub const MODE_LOWEST_RTT: u32 = 2;
 /// Session stickiness granularity.
 pub const STICKY_NONE: u32 = 0;
 pub const STICKY_FLOW: u32 = 1; // 5-tuple (proto, src_ip, dst_ip, sport, dport)
-pub const STICKY_DST: u32 = 2;  // (src_ip, dst_ip)
-pub const STICKY_SRC: u32 = 3;  // (src_ip)
+pub const STICKY_DST: u32 = 2; // (src_ip, dst_ip)
+pub const STICKY_SRC: u32 = 3; // (src_ip)
 
 /// Policy rule actions for `CLIENT_POLICY` and `POLICY_LPM`.
 pub const RULE_ACTION_DEFAULT: u32 = 0;
@@ -78,7 +78,7 @@ impl Default for GlobalConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WanState {
     pub enabled: u32,
-    /// 1 = health probe UP, 0 = DOWN (updated atomically by userspace prober in <1ms).
+    /// 1 = health probe UP, 0 = DOWN.
     pub up: u32,
     /// Relative load-balance weight (>= 1 when enabled).
     pub weight: u32,
@@ -86,7 +86,7 @@ pub struct WanState {
     pub metric: u32,
     /// Smoothed EWMA RTT in microseconds (0 = unmeasured).
     pub rtt_us: u32,
-    /// Policy routing fwmark value (e.g. 0x1000_0000 for slot 0).
+    /// Policy routing fwmark value (e.g. 0x0400_0000 for slot 0).
     pub fwmark: u32,
     /// Linux routing table ID (e.g. 1000 for slot 0).
     pub table_id: u32,
@@ -164,18 +164,32 @@ pub struct GlobalCounters {
 }
 
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with eight u32 configuration words,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with eight u32 words including the explicit pad,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for WanState {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with four 32-bit words followed by 128 ring bytes,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for WanSchedule {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with four u32 rule fields,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for PolicyRule {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with one u64 followed by two u32 fields,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for StickyEntry {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with four contiguous u64 counters,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for WanCounters {}
 #[cfg(feature = "user")]
+// SAFETY: repr(C) with nine contiguous u64 counters,
+// no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for GlobalCounters {}
 
 /// Pure-Rust WAN selection algorithm shared between eBPF and host unit tests.
@@ -195,7 +209,7 @@ pub fn select_wan_slot(wans: &[WanState; MAX_WANS], wan_count: u32, mode: u32, h
         let mut i = 0usize;
         while i < MAX_WANS {
             if i < limit && wans[i].enabled != 0 && wans[i].up != 0 {
-                let w = if wans[i].weight > 0 { wans[i].weight } else { 1 };
+                let w = wans[i].weight.max(1);
                 total_w = total_w.saturating_add(w);
             }
             i += 1;
@@ -208,7 +222,7 @@ pub fn select_wan_slot(wans: &[WanState; MAX_WANS], wan_count: u32, mode: u32, h
         let mut j = 0usize;
         while j < MAX_WANS {
             if j < limit && wans[j].enabled != 0 && wans[j].up != 0 {
-                let w = if wans[j].weight > 0 { wans[j].weight } else { 1 };
+                let w = wans[j].weight.max(1);
                 acc = acc.saturating_add(w);
                 if target < acc {
                     return j as i32;
@@ -250,11 +264,13 @@ pub fn select_wan_slot(wans: &[WanState; MAX_WANS], wan_count: u32, mode: u32, h
     let mut best_metric: u32 = u32::MAX;
     let mut i = 0usize;
     while i < MAX_WANS {
-        if i < limit && wans[i].enabled != 0 && wans[i].up != 0 {
-            if best_idx < 0 || wans[i].metric < best_metric {
-                best_idx = i as i32;
-                best_metric = wans[i].metric;
-            }
+        if i < limit
+            && wans[i].enabled != 0
+            && wans[i].up != 0
+            && (best_idx < 0 || wans[i].metric < best_metric)
+        {
+            best_idx = i as i32;
+            best_metric = wans[i].metric;
         }
         i += 1;
     }
@@ -284,7 +300,7 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
             if first_healthy < 0 {
                 first_healthy = i as i32;
             }
-            let w = if wans[i].weight > 0 { wans[i].weight } else { 1 };
+            let w = wans[i].weight.max(1);
             total_w += w as u64;
         }
         i += 1;
@@ -299,7 +315,7 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
     i = 0;
     while i < limit {
         if wans[i].enabled != 0 && wans[i].up != 0 {
-            let w = if wans[i].weight > 0 { wans[i].weight } else { 1 } as u64;
+            let w = wans[i].weight.max(1) as u64;
             let mut c = ((w * (WEIGHT_TABLE_LEN as u64)) / total_w) as usize;
             if c == 0 {
                 c = 1;
@@ -336,7 +352,7 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
         i = 0;
         while i < limit {
             if wans[i].enabled != 0 && wans[i].up != 0 {
-                let w = if wans[i].weight > 0 { wans[i].weight } else { 1 } as i64;
+                let w = wans[i].weight.max(1) as i64;
                 let rem = w * (WEIGHT_TABLE_LEN as i64) - (counts[i] as i64) * (total_w as i64);
                 if rem > best_rem {
                     best_rem = rem;
@@ -401,13 +417,34 @@ mod tests {
     }
 
     #[test]
-    fn wan_marks_fit_within_high_nibble_without_overlap() {
+    fn map_layouts_match_abi_v2() {
+        use core::mem::size_of;
+        assert_eq!(MWAN_EBPF_ABI_VERSION, 2);
+        assert_eq!(size_of::<GlobalConfig>(), 32);
+        assert_eq!(size_of::<WanState>(), 32);
+        assert_eq!(size_of::<WanSchedule>(), 144);
+        assert_eq!(size_of::<PolicyRule>(), 16);
+        assert_eq!(size_of::<StickyEntry>(), 16);
+        assert_eq!(size_of::<WanCounters>(), 32);
+        assert_eq!(size_of::<GlobalCounters>(), 72);
+    }
+
+    #[test]
+    fn wan_marks_fit_within_high_six_bits_without_overlap() {
         for slot in 0..(MAX_WANS as u32) {
             let m = wan_slot_mark(slot);
             assert_ne!(m, 0);
             assert_eq!(m & !MWAN_MARK_MASK, 0);
-            assert_eq!(m & 0x0100_0000, 0, "must not collide with campus-qos media mark");
-            assert_eq!(m & 0x000f_ffff, 0, "must not collide with ua2f-rs mark space");
+            assert_eq!(
+                m & 0x0100_0000,
+                0,
+                "must not collide with campus-qos media mark"
+            );
+            assert_eq!(
+                m & 0x000f_ffff,
+                0,
+                "must not collide with ua2f-rs mark space"
+            );
         }
     }
 
@@ -482,25 +519,25 @@ mod tests {
         assert_eq!(c0, 96);
         assert_eq!(c1, 32);
         // SWRR must spread 3:1 smoothly in every 4-slot window (no tail clumping)
-        for win in s.weighted_ring.chunks_exact(4) {
+        for win in s.weighted_ring.as_chunks::<4>().0 {
             assert_eq!(win.iter().filter(|&&x| x == 0).count(), 3);
             assert_eq!(win.iter().filter(|&&x| x == 1).count(), 1);
         }
 
         // 4 equal WANs must cycle 0,1,2,3 across every 4 consecutive slots
         let mut w4 = [WanState::default(); MAX_WANS];
-        for i in 0..4usize {
-            w4[i] = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
+        for (i, wan) in w4.iter_mut().enumerate().take(4) {
+            *wan = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
         }
         let s4 = compute_wan_schedule(&w4, 4);
-        for win in s4.weighted_ring.chunks_exact(4) {
+        for win in s4.weighted_ring.as_chunks::<4>().0 {
             assert_eq!(win, &[0, 1, 2, 3]);
         }
 
         // 20 equal lines (10 accounts x 2 channels)
         let mut w20 = [WanState::default(); MAX_WANS];
-        for i in 0..20usize {
-            w20[i] = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
+        for (i, wan) in w20.iter_mut().enumerate().take(20) {
+            *wan = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
         }
         let s20 = compute_wan_schedule(&w20, 20);
         assert_eq!(s20.weighted_valid, 1);

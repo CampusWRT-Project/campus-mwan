@@ -27,39 +27,32 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 MWAN_PID=""
 SRV_PID=""
-TMP_DIR="/tmp/campus-mwan-e2e"
+TMP_DIR="$(mktemp -d /tmp/campus-mwan-e2e.XXXXXXXX)"
+created_namespaces=()
+# Keep local test requests inside the namespace, even on hosts with a proxy.
+export NO_PROXY='*' no_proxy='*'
 
 cleanup() {
     set +e
     [ -n "$MWAN_PID" ] && kill -TERM "$MWAN_PID" 2>/dev/null && wait "$MWAN_PID" 2>/dev/null
     [ -n "$SRV_PID" ] && kill -TERM "$SRV_PID" 2>/dev/null && wait "$SRV_PID" 2>/dev/null
-    ip netns del ns_mw_lan 2>/dev/null
-    ip netns del ns_mw_rtr 2>/dev/null
-    ip netns del ns_mw_isp 2>/dev/null
-    rm -rf "$TMP_DIR"
+    local ns
+    for ns in "${created_namespaces[@]}"; do
+        ip netns del "$ns"
+    done
+    rm -rf -- "$TMP_DIR"
 }
 trap cleanup EXIT
 
-rm -rf "$TMP_DIR"
-mkdir -p "$TMP_DIR"
-
-# 1. Build isolated 3-netns Dual-WAN lab (does not touch host networking)
-ip netns del ns_mw_lan 2>/dev/null || true
-ip netns del ns_mw_rtr 2>/dev/null || true
-ip netns del ns_mw_isp 2>/dev/null || true
-
-ip netns add ns_mw_lan
-ip netns add ns_mw_rtr
-ip netns add ns_mw_isp
-
+# A name collision aborts setup without deleting an existing namespace.
 for ns in ns_mw_lan ns_mw_rtr ns_mw_isp; do
+    ip netns add "$ns"
+    created_namespaces+=("$ns")
     ip -n "$ns" link set lo up
 done
 
 # LAN <-> Router bridge
-ip link add veth_lan_c type veth peer name veth_lan_r
-ip link set veth_lan_c netns ns_mw_lan
-ip link set veth_lan_r netns ns_mw_rtr
+ip -n ns_mw_lan link add veth_lan_c type veth peer name veth_lan_r netns ns_mw_rtr
 
 ip -n ns_mw_rtr link add br_mw_lan type bridge
 ip -n ns_mw_rtr link set veth_lan_r master br_mw_lan
@@ -73,13 +66,9 @@ ip -n ns_mw_lan addr add 192.168.200.20/24 dev veth_lan_c
 ip -n ns_mw_lan route add default via 192.168.200.1 dev veth_lan_c
 
 # Router <-> ISP WAN1 & WAN2
-ip link add veth_w1_r type veth peer name veth_w1_i
-ip link set veth_w1_r netns ns_mw_rtr
-ip link set veth_w1_i netns ns_mw_isp
+ip -n ns_mw_rtr link add veth_w1_r type veth peer name veth_w1_i netns ns_mw_isp
 
-ip link add veth_w2_r type veth peer name veth_w2_i
-ip link set veth_w2_r netns ns_mw_rtr
-ip link set veth_w2_i netns ns_mw_isp
+ip -n ns_mw_rtr link add veth_w2_r type veth peer name veth_w2_i netns ns_mw_isp
 
 ip -n ns_mw_rtr link set veth_w1_r up
 ip -n ns_mw_rtr addr add 10.99.1.2/24 dev veth_w1_r
@@ -313,7 +302,7 @@ sleep 0.6
 
 C1=0
 C2=0
-for _ in $(seq 1 40); do
+for ((i = 0; i < 40; i++)); do
     SRC=$(ip netns exec ns_mw_lan curl -s --max-time 2 --interface 192.168.200.10 http://203.0.113.50:8080/)
     if [ "$SRC" = "10.99.1.2" ]; then C1=$((C1 + 1)); fi
     if [ "$SRC" = "10.99.2.2" ]; then C2=$((C2 + 1)); fi
@@ -357,7 +346,7 @@ PYEOF
 pass "HTTP probe + netem measured WAN1 higher RTT than WAN2"
 
 LR_W2=0
-for _ in $(seq 1 10); do
+for ((i = 0; i < 10; i++)); do
     SRC=$(ip netns exec ns_mw_lan curl -s --max-time 2 --interface 192.168.200.10 http://203.0.113.50:8080/)
     [ "$SRC" = "10.99.2.2" ] && LR_W2=$((LR_W2 + 1))
 done
@@ -370,7 +359,7 @@ fi
 # Test 8: Clean SIGTERM shutdown & teardown of ip rules + clsact filter
 echo "=== Verifying clean SIGTERM teardown ==="
 kill -TERM "$MWAN_PID"
-wait "$MWAN_PID" || true
+wait "$MWAN_PID" || fail "mwan-core exited unsuccessfully on SIGTERM"
 MWAN_PID=""
 sleep 0.3
 

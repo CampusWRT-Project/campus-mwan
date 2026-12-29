@@ -173,6 +173,21 @@ struct RawRule {
     fallback: u32,
 }
 
+pub fn is_safe_iface_name(dev: &str) -> bool {
+    !dev.is_empty()
+        && dev.len() < libc::IFNAMSIZ
+        && !matches!(dev, "." | "all" | "default")
+        && !dev.starts_with('-')
+        && !dev.contains("..")
+        && dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+pub fn valid_table_id(id: u32) -> bool {
+    (100..=65_000).contains(&id) && !(253..=255).contains(&id)
+}
+
 pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     let mut cfg = LoadedConfig::default();
     let mut raw_rules: Vec<RawRule> = Vec::new();
@@ -185,7 +200,10 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
             continue;
         }
 
-        if let Some((k, v)) = line.split_once('=') {
+        if let Some((k, v)) = line
+            .split_once('=')
+            .filter(|(k, _)| !k.trim().contains(char::is_whitespace))
+        {
             let key = k.trim();
             let val = v.trim();
             match key {
@@ -238,13 +256,21 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 let slot = cfg.wans.len() as u32;
                 let name = parts[1].to_string();
                 let dev = parts[2].to_string();
+                if !is_safe_iface_name(&dev) {
+                    return Err(format!("line {}: invalid WAN device", line_no + 1));
+                }
+                if cfg.wans.iter().any(|w| w.name == name) {
+                    return Err(format!("line {}: duplicate WAN name", line_no + 1));
+                }
                 let weight = parts[3].parse::<u32>().unwrap_or(1).clamp(1, 100);
                 let metric = parts[4].parse::<u32>().unwrap_or(10 + slot * 10);
-                let req_table_id = parts[5]
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&t| t >= 100 && t <= 65000)
-                    .unwrap_or(1000 + slot);
+                let req_table_id = parts[5].parse::<u32>().unwrap_or(1000 + slot);
+                if !valid_table_id(req_table_id) {
+                    return Err(format!(
+                        "line {}: reserved or out-of-range routing table ID",
+                        line_no + 1
+                    ));
+                }
                 let mut table_id = req_table_id;
                 if used_tables.contains(&table_id) {
                     let mut cand = 1000 + slot;
@@ -302,10 +328,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 if parts.len() < 4 {
                     continue;
                 }
-                let fallback = parts
-                    .get(4)
-                    .map(|s| u32::from(parse_bool(s)))
-                    .unwrap_or(1);
+                let fallback = parts.get(4).map(|s| u32::from(parse_bool(s))).unwrap_or(1);
                 raw_rules.push(RawRule {
                     is_lpm: parts[0] == "lpm",
                     selector: parts[1].to_string(),
@@ -328,16 +351,19 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     let mut name_to_slot: HashMap<String, u32> = HashMap::new();
     for w in &cfg.wans {
         name_to_slot.insert(w.name.clone(), w.slot);
-        name_to_slot.insert(w.dev.clone(), w.slot);
+        // An explicit WAN name always wins over a device alias.
+        name_to_slot.entry(w.dev.clone()).or_insert(w.slot);
     }
 
     for rr in raw_rules {
         let rule = match rr.action_kind.as_str() {
             "pin" => {
-                let slot = name_to_slot
-                    .get(&rr.target)
-                    .copied()
-                    .or_else(|| rr.target.parse::<u32>().ok().filter(|&i| (i as usize) < cfg.wans.len()));
+                let slot = name_to_slot.get(&rr.target).copied().or_else(|| {
+                    rr.target
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&i| (i as usize) < cfg.wans.len())
+                });
                 let Some(wan_idx) = slot else {
                     continue;
                 };
@@ -414,8 +440,14 @@ wan wan2 eth2 1 20 1001 icmp 114.114.114.114 2000 1000 2 2 -
         assert_eq!(cfg.global.default_mode, MODE_WEIGHTED);
         assert_eq!(cfg.global.sticky_mode, STICKY_FLOW);
         assert_eq!(cfg.global.sticky_timeout_s, 300);
-        assert_eq!(cfg.global.lan_ip_host, u32::from(Ipv4Addr::new(192, 168, 100, 1)));
-        assert_eq!(cfg.global.lan_mask_host, u32::from(Ipv4Addr::new(255, 255, 255, 0)));
+        assert_eq!(
+            cfg.global.lan_ip_host,
+            u32::from(Ipv4Addr::new(192, 168, 100, 1))
+        );
+        assert_eq!(
+            cfg.global.lan_mask_host,
+            u32::from(Ipv4Addr::new(255, 255, 255, 0))
+        );
         assert_eq!(cfg.global.flags, CFG_FLAG_PRESERVE_MARK);
         assert_eq!(cfg.global.wan_count, 2);
         assert!(cfg.manage_routes);
@@ -481,5 +513,31 @@ wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
         assert_eq!(cfg.wans[3].table_id, 1003);
         assert_eq!(cfg.wans[2].fwmark, 0x0c00_0000);
         assert_eq!(cfg.wans[3].fwmark, 0x1000_0000);
+    }
+
+    #[test]
+    fn rejects_reserved_tables_and_invalid_devices() {
+        for table in [99, 253, 254, 255, 65001] {
+            assert!(
+                parse_config_str(&format!("wan w eth1 1 10 {table} none - 1000 500 3 2 -"))
+                    .is_err()
+            );
+        }
+        for dev in ["all", "default", ".", "-test", "bad/name", "bad\0name"] {
+            assert!(
+                parse_config_str(&format!("wan w {dev} 1 10 1000 none - 1000 500 3 2 -")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_http_queries_and_prefers_explicit_wan_names() {
+        let sample = "wan uplink eth0 1 10 1000 http http://192.0.2.1/check?a=1 1000 500 3 2 -\n\
+                      wan backup uplink 1 20 1001 none - 1000 500 3 2 -\n\
+                      client 192.0.2.3 pin uplink";
+        let cfg = parse_config_str(sample).unwrap();
+        assert_eq!(cfg.wans[0].targets[0], "http://192.0.2.1/check?a=1");
+        assert_eq!(cfg.client_rules[0].rule.wan_idx, 0);
+        assert!(parse_config_str(&sample.replace("wan backup", "wan uplink")).is_err());
     }
 }

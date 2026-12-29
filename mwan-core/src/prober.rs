@@ -1,6 +1,5 @@
-use std::ffi::CString;
-use std::mem;
-use std::net::Ipv4Addr;
+mod socket;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -10,18 +9,29 @@ use crate::config::{ProbeMode, WanConfig};
 
 const LOSS_WINDOW_SIZE: usize = 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Up,
+    Down,
+}
+
+impl LinkState {
+    pub fn is_up(self) -> bool {
+        self == Self::Up
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HealthUpdate {
     pub slot: u32,
-    pub up: bool,
-    pub state_changed: bool,
+    pub state: LinkState,
     pub rtt_us: u32,
     pub loss_pct: f64,
 }
 
 #[derive(Clone, Debug)]
 pub struct HealthStateMachine {
-    is_up: bool,
+    state: LinkState,
     consec_fail: u32,
     consec_ok: u32,
     down_count: u32,
@@ -33,9 +43,9 @@ pub struct HealthStateMachine {
 }
 
 impl HealthStateMachine {
-    pub fn new(initial_up: bool, down_count: u32, up_count: u32) -> Self {
+    pub fn new(state: LinkState, down_count: u32, up_count: u32) -> Self {
         Self {
-            is_up: initial_up,
+            state,
             consec_fail: 0,
             consec_ok: 0,
             down_count: down_count.max(1),
@@ -48,15 +58,15 @@ impl HealthStateMachine {
     }
 
     /// Records one probe outcome; returns `true` if `is_up` transitioned.
-    pub fn record(&mut self, ok: bool, rtt_us: u32) -> bool {
-        self.window[self.window_idx] = ok;
+    pub fn record(&mut self, sample: Option<u32>) -> bool {
+        self.window[self.window_idx] = sample.is_some();
         self.window_idx = (self.window_idx + 1) % LOSS_WINDOW_SIZE;
         if self.window_len < LOSS_WINDOW_SIZE {
             self.window_len += 1;
         }
 
-        let prev = self.is_up;
-        if ok {
+        let prev = self.state;
+        if let Some(rtt_us) = sample {
             self.consec_fail = 0;
             self.consec_ok = self.consec_ok.saturating_add(1);
             if rtt_us > 0 {
@@ -67,22 +77,18 @@ impl HealthStateMachine {
                     self.ewma_rtt_us = ((self.ewma_rtt_us as u64 * 3 + rtt_us as u64) / 4) as u32;
                 }
             }
-            if !self.is_up && self.consec_ok >= self.up_count {
-                self.is_up = true;
+            if !self.state.is_up() && self.consec_ok >= self.up_count {
+                self.state = LinkState::Up;
             }
         } else {
             self.consec_ok = 0;
             self.consec_fail = self.consec_fail.saturating_add(1);
-            if self.is_up && self.consec_fail >= self.down_count {
-                self.is_up = false;
+            if self.state.is_up() && self.consec_fail >= self.down_count {
+                self.state = LinkState::Down;
             }
         }
 
-        self.is_up != prev
-    }
-
-    pub fn is_up(&self) -> bool {
-        self.is_up
+        self.state != prev
     }
 
     pub fn rtt_us(&self) -> u32 {
@@ -101,523 +107,59 @@ impl HealthStateMachine {
     }
 }
 
-pub fn internet_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        let word = u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        sum = sum.wrapping_add(word);
-        i += 2;
-    }
-    if i < data.len() {
-        sum = sum.wrapping_add((data[i] as u32) << 8);
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-#[cfg(target_os = "linux")]
-fn bind_socket_to_wan(fd: libc::c_int, dev: &str, fwmark: u32) -> bool {
-    if !dev.is_empty() {
-        if let Ok(cdev) = CString::new(dev) {
-            let ret = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_BINDTODEVICE,
-                    cdev.as_ptr() as *const libc::c_void,
-                    cdev.as_bytes_with_nul().len() as libc::socklen_t,
-                )
-            };
-            if ret < 0 {
-                return false;
-            }
-        }
-    }
-    if fwmark != 0 {
-        let mark = fwmark as libc::c_uint;
-        let _ = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                (&mark as *const libc::c_uint) as *const libc::c_void,
-                mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            )
-        };
-    }
-    true
-}
-
-#[cfg(not(target_os = "linux"))]
-fn bind_socket_to_wan(_fd: i32, _dev: &str, _fwmark: u32) -> bool {
-    false
-}
-
-fn parse_ip_port(target: &str, default_port: u16) -> Option<(Ipv4Addr, u16)> {
-    let trimmed = target.trim();
-    if let Some((ip_s, port_s)) = trimmed.rsplit_once(':') {
-        let ip: Ipv4Addr = ip_s.parse().ok()?;
-        let port: u16 = port_s.parse().ok()?;
-        Some((ip, port))
-    } else {
-        let ip: Ipv4Addr = trimmed.parse().ok()?;
-        Some((ip, default_port))
-    }
-}
-
-fn parse_http_target(target: &str) -> Option<(Ipv4Addr, u16, String)> {
-    let stripped = target
-        .trim()
-        .strip_prefix("http://")
-        .unwrap_or(target.trim());
-    let (authority, path) = match stripped.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (stripped, "/".to_string()),
-    };
-    let (ip, port) = parse_ip_port(authority, 80)?;
-    Some((ip, port, path))
-}
-
-#[cfg(target_os = "linux")]
-fn probe_tcp(dev: &str, fwmark: u32, target: &str, timeout_ms: u64, stop: &AtomicBool) -> Option<u32> {
-    if stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let (ip, port) = parse_ip_port(target, 80)?;
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-
-    let result = (|| {
-        if !bind_socket_to_wan(fd, dev, fwmark) {
-            return None;
-        }
-        let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_port = port.to_be();
-        sa.sin_addr = libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
-        };
-
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms);
-        let rc = unsafe {
-            libc::connect(
-                fd,
-                (&sa as *const libc::sockaddr_in) as *const libc::sockaddr,
-                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            return Some(start.elapsed().as_micros().max(1) as u32);
-        }
-        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if err != libc::EINPROGRESS {
-            return None;
-        }
-
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let rem = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(100) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let pr = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
-            if pr == 0 {
-                continue;
-            }
-            break;
-        }
-        let mut so_err: libc::c_int = 0;
-        let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
-        let gr = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&mut so_err as *mut libc::c_int) as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if gr == 0 && so_err == 0 {
-            Some(start.elapsed().as_micros().max(1) as u32)
-        } else {
-            None
-        }
-    })();
-
-    unsafe {
-        libc::close(fd);
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn probe_http(dev: &str, fwmark: u32, target: &str, timeout_ms: u64, stop: &AtomicBool) -> Option<u32> {
-    if stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let (ip, port, path) = parse_http_target(target)?;
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-
-    let result = (|| {
-        if !bind_socket_to_wan(fd, dev, fwmark) {
-            return None;
-        }
-        let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_port = port.to_be();
-        sa.sin_addr = libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
-        };
-
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms);
-        let rc = unsafe {
-            libc::connect(
-                fd,
-                (&sa as *const libc::sockaddr_in) as *const libc::sockaddr,
-                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err != libc::EINPROGRESS {
-                return None;
-            }
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return None;
-                }
-                let rem = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .min(100) as libc::c_int;
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                let pr = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
-                if pr < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return None;
-                }
-                if pr == 0 {
-                    continue;
-                }
-                break;
-            }
-            let mut so_err: libc::c_int = 0;
-            let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
-            let gr = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&mut so_err as *mut libc::c_int) as *mut libc::c_void,
-                    &mut len,
-                )
-            };
-            if gr != 0 || so_err != 0 {
-                return None;
-            }
-        }
-
-        let req = format!(
-            "HEAD {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: campus-mwan/0.1\r\nConnection: close\r\n\r\n"
-        );
-        let sent = unsafe {
-            libc::send(
-                fd,
-                req.as_ptr() as *const libc::c_void,
-                req.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if sent <= 0 {
-            return None;
-        }
-
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let rem = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(100) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let pr = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
-            if pr == 0 {
-                continue;
-            }
-            break;
-        }
-
-        let mut buf = [0u8; 128];
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-        if n < 12 {
-            return None;
-        }
-        let head = std::str::from_utf8(&buf[..n as usize]).ok()?;
-        let code_str = head.split_whitespace().nth(1)?;
-        let code: u16 = code_str.parse().ok()?;
-        if (200..400).contains(&code) {
-            Some(start.elapsed().as_micros().max(1) as u32)
-        } else {
-            None
-        }
-    })();
-
-    unsafe {
-        libc::close(fd);
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn probe_icmp(
-    dev: &str,
-    fwmark: u32,
-    target: &str,
-    ident: u16,
+fn probe_wan_once(
+    wan: &WanConfig,
     seq: u16,
-    timeout_ms: u64,
     stop: &AtomicBool,
+    mut probe: impl FnMut(&str) -> Option<u32>,
 ) -> Option<u32> {
-    if stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let (ip, _) = parse_ip_port(target, 0)?;
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET,
-            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            libc::IPPROTO_ICMP,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-
-    // Filter kernel raw socket to deliver ONLY ICMP Echo Reply (type 0) packets.
-    unsafe {
-        const ICMP_FILTER: libc::c_int = 1;
-        let filter_mask: u32 = !(1u32 << 0);
-        libc::setsockopt(
-            fd,
-            libc::SOL_RAW,
-            ICMP_FILTER,
-            &filter_mask as *const u32 as *const libc::c_void,
-            mem::size_of::<u32>() as libc::socklen_t,
-        );
-    }
-
-    let result = (|| {
-        if !bind_socket_to_wan(fd, dev, fwmark) {
-            return None;
-        }
-        let mut pkt = [0u8; 16];
-        pkt[0] = 8; // Echo Request
-        pkt[1] = 0; // Code 0
-        pkt[4..6].copy_from_slice(&ident.to_be_bytes());
-        pkt[6..8].copy_from_slice(&seq.to_be_bytes());
-        pkt[8..16].copy_from_slice(b"CMWAN001");
-        let csum = internet_checksum(&pkt);
-        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
-
-        let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_addr = libc::in_addr {
-            s_addr: u32::from(ip).to_be(),
-        };
-
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(timeout_ms);
-        let sent = unsafe {
-            libc::sendto(
-                fd,
-                pkt.as_ptr() as *const libc::c_void,
-                pkt.len(),
-                0,
-                (&sa as *const libc::sockaddr_in) as *const libc::sockaddr,
-                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return None;
-        }
-
-        let mut recv_buf = [0u8; 256];
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let rem = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .min(100) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let pr = unsafe { libc::poll(&mut pfd, 1, rem.max(1)) };
-            if pr < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
-            if pr == 0 {
-                continue;
-            }
-
-            let mut from: libc::sockaddr_in = unsafe { mem::zeroed() };
-            let mut from_len = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            let n = unsafe {
-                libc::recvfrom(
-                    fd,
-                    recv_buf.as_mut_ptr() as *mut libc::c_void,
-                    recv_buf.len(),
-                    0,
-                    (&mut from as *mut libc::sockaddr_in) as *mut libc::sockaddr,
-                    &mut from_len,
-                )
-            };
-            if n < 28 {
-                continue;
-            }
-            let ihl = ((recv_buf[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || (n as usize) < ihl + 8 {
-                continue;
-            }
-            let src_ip = Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr));
-            if src_ip != ip {
-                continue;
-            }
-            let icmp = &recv_buf[ihl..n as usize];
-            let reply_type = icmp[0];
-            let reply_id = u16::from_be_bytes([icmp[4], icmp[5]]);
-            let reply_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-            if reply_type == 0 && reply_id == ident && reply_seq == seq {
-                return Some(start.elapsed().as_micros().max(1) as u32);
-            }
-        }
-    })();
-
-    unsafe {
-        libc::close(fd);
-    }
-    result
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_tcp(_dev: &str, _fwmark: u32, _target: &str, _timeout_ms: u64, _stop: &AtomicBool) -> Option<u32> {
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_http(_dev: &str, _fwmark: u32, _target: &str, _timeout_ms: u64, _stop: &AtomicBool) -> Option<u32> {
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_icmp(
-    _dev: &str,
-    _fwmark: u32,
-    _target: &str,
-    _ident: u16,
-    _seq: u16,
-    _timeout_ms: u64,
-    _stop: &AtomicBool,
-) -> Option<u32> {
-    None
-}
-
-fn probe_wan_once(wan: &WanConfig, ident: u16, seq: u16, stop: &AtomicBool) -> (bool, u32) {
     if wan.probe_mode == ProbeMode::None || wan.targets.is_empty() {
-        return (true, 0);
+        return Some(0);
     }
     let n = wan.targets.len();
-    let start_idx = (seq as usize) % n;
+    let start_idx = usize::from(seq) % n;
     for offset in 0..n {
         if stop.load(Ordering::Relaxed) {
-            return (false, 0);
+            break;
         }
-        let target = &wan.targets[(start_idx + offset) % n];
-        let rtt = match wan.probe_mode {
-            ProbeMode::Tcp => probe_tcp(&wan.dev, wan.fwmark, target, wan.timeout_ms, stop),
-            ProbeMode::Http => probe_http(&wan.dev, wan.fwmark, target, wan.timeout_ms, stop),
-            ProbeMode::Icmp => probe_icmp(&wan.dev, wan.fwmark, target, ident, seq, wan.timeout_ms, stop),
-            ProbeMode::None => Some(0),
-        };
-        if let Some(us) = rtt {
-            return (true, us);
+        if let Some(rtt) = probe(&wan.targets[(start_idx + offset) % n]) {
+            return Some(rtt);
         }
     }
-    (false, 0)
+    None
+}
+
+// Never discard a transition on saturation. A blocking send would deadlock reload,
+// where the receiver joins the old workers before starting the next generation.
+fn publish(
+    tx: &mpsc::SyncSender<HealthUpdate>,
+    mut update: HealthUpdate,
+    stop: &AtomicBool,
+) -> bool {
+    let mut warned = false;
+    loop {
+        match tx.try_send(update) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                eprintln!("campus-mwan: health receiver disconnected, stopping prober");
+                return false;
+            }
+            Err(mpsc::TrySendError::Full(pending)) => {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if !warned {
+                    eprintln!(
+                        "campus-mwan: health queue full, retrying slot {}",
+                        pending.slot
+                    );
+                    warned = true;
+                }
+                update = pending;
+                thread::park_timeout(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 pub struct ProberManager {
@@ -628,8 +170,8 @@ pub struct ProberManager {
 impl ProberManager {
     pub fn start(
         wans: &[WanConfig],
-        initial_up: &[bool],
-        tx: mpsc::Sender<HealthUpdate>,
+        initial_up: &[LinkState],
+        tx: &mpsc::SyncSender<HealthUpdate>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
@@ -639,7 +181,7 @@ impl ProberManager {
             if !wan.enabled || wan.probe_mode == ProbeMode::None || wan.targets.is_empty() {
                 continue;
             }
-            let init_up = initial_up.get(idx).copied().unwrap_or(true);
+            let init_up = initial_up.get(idx).copied().unwrap_or(LinkState::Down);
             let stop_c = Arc::clone(&stop);
             let tx_c = tx.clone();
             let ident = (pid_base << 5) | ((wan.slot as u16) & 0x1F);
@@ -655,27 +197,33 @@ impl ProberManager {
 
                     while !stop_c.load(Ordering::Relaxed) {
                         let tick_start = Instant::now();
-                        let (ok, rtt_us) = probe_wan_once(&wan, ident, seq, &stop_c);
+                        let sample = probe_wan_once(&wan, seq, &stop_c, |target| {
+                            socket::probe(&wan, target, ident, seq, &stop_c)
+                        });
                         if stop_c.load(Ordering::Relaxed) {
                             break;
                         }
                         seq = seq.wrapping_add(1);
-                        let changed = sm.record(ok, rtt_us);
+                        sm.record(sample);
 
-                        let _ = tx_c.send(HealthUpdate {
-                            slot: wan.slot,
-                            up: sm.is_up(),
-                            state_changed: changed,
-                            rtt_us: sm.rtt_us(),
-                            loss_pct: sm.loss_pct(),
-                        });
+                        if !publish(
+                            &tx_c,
+                            HealthUpdate {
+                                slot: wan.slot,
+                                state: sm.state,
+                                rtt_us: sm.rtt_us(),
+                                loss_pct: sm.loss_pct(),
+                            },
+                            &stop_c,
+                        ) {
+                            break;
+                        }
 
-                        let elapsed = tick_start.elapsed();
-                        let mut rem = interval.saturating_sub(elapsed);
-                        while rem > Duration::ZERO && !stop_c.load(Ordering::Relaxed) {
-                            let nap = rem.min(Duration::from_millis(100));
-                            thread::sleep(nap);
-                            rem = rem.saturating_sub(nap);
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let Some(rem) = interval.checked_sub(tick_start.elapsed()) else {
+                                break;
+                            };
+                            thread::park_timeout(rem);
                         }
                     }
                 });
@@ -689,20 +237,18 @@ impl ProberManager {
 
         Self { stop, handles }
     }
-
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
-    }
 }
 
 impl Drop for ProberManager {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for h in self.handles.drain(..) {
-            let _ = h.join();
+        for handle in &self.handles {
+            handle.thread().unpark();
+        }
+        for handle in self.handles.drain(..) {
+            if handle.join().is_err() {
+                eprintln!("campus-mwan: prober thread panicked");
+            }
         }
     }
 }
@@ -713,71 +259,46 @@ mod tests {
 
     #[test]
     fn health_hysteresis_prevents_flapping() {
-        let mut sm = HealthStateMachine::new(true, 3, 2);
-        assert!(sm.is_up());
+        let mut sm = HealthStateMachine::new(LinkState::Up, 3, 2);
+        assert!(sm.state.is_up());
 
         // 2 consecutive failures must NOT trigger DOWN when down_count=3
-        assert!(!sm.record(false, 0));
-        assert!(sm.is_up());
-        assert!(!sm.record(false, 0));
-        assert!(sm.is_up());
+        assert!(!sm.record(None));
+        assert!(sm.state.is_up());
+        assert!(!sm.record(None));
+        assert!(sm.state.is_up());
 
         // Single success resets consecutive failure counter
-        assert!(!sm.record(true, 10_000));
-        assert!(sm.is_up());
+        assert!(!sm.record(Some(10_000)));
+        assert!(sm.state.is_up());
         assert_eq!(sm.rtt_us(), 10_000);
 
         // 3 consecutive failures -> DOWN
-        assert!(!sm.record(false, 0));
-        assert!(!sm.record(false, 0));
-        assert!(sm.record(false, 0));
-        assert!(!sm.is_up());
+        assert!(!sm.record(None));
+        assert!(!sm.record(None));
+        assert!(sm.record(None));
+        assert!(!sm.state.is_up());
 
         // 1 success must NOT trigger UP when up_count=2
-        assert!(!sm.record(true, 20_000));
-        assert!(!sm.is_up());
+        assert!(!sm.record(Some(20_000)));
+        assert!(!sm.state.is_up());
 
         // 2nd consecutive success -> UP
-        assert!(sm.record(true, 20_000));
-        assert!(sm.is_up());
+        assert!(sm.record(Some(20_000)));
+        assert!(sm.state.is_up());
     }
 
     #[test]
     fn sliding_window_loss_and_ewma_rtt() {
-        let mut sm = HealthStateMachine::new(true, 5, 2);
-        sm.record(true, 10_000);
+        let mut sm = HealthStateMachine::new(LinkState::Up, 5, 2);
+        sm.record(Some(10_000));
         assert_eq!(sm.rtt_us(), 10_000);
-        sm.record(true, 14_000);
+        sm.record(Some(14_000));
         // (10000*3 + 14000) / 4 = 11000
         assert_eq!(sm.rtt_us(), 11_000);
-        sm.record(false, 0);
-        sm.record(false, 0);
+        sm.record(None);
+        sm.record(None);
         assert!((sm.loss_pct() - 50.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn icmp_checksum_validates_rfc1071() {
-        let mut pkt = [0u8; 16];
-        pkt[0] = 8;
-        pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
-        pkt[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
-        pkt[8..16].copy_from_slice(b"CMWAN001");
-        let csum = internet_checksum(&pkt);
-        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
-        // Checksum over packet including valid checksum yields 0
-        assert_eq!(internet_checksum(&pkt), 0);
-    }
-
-    #[test]
-    fn parses_http_targets() {
-        assert_eq!(
-            parse_http_target("http://203.0.113.50:8080/health"),
-            Some((Ipv4Addr::new(203, 0, 113, 50), 8080, "/health".to_string()))
-        );
-        assert_eq!(
-            parse_http_target("203.0.113.50"),
-            Some((Ipv4Addr::new(203, 0, 113, 50), 80, "/".to_string()))
-        );
     }
 
     #[test]
@@ -800,10 +321,50 @@ mod tests {
             down_count: 3,
             up_count: 2,
         };
-        let t0 = Instant::now();
-        let (ok, rtt) = probe_wan_once(&wan, 1, 1, &stop);
-        assert!(!ok);
-        assert_eq!(rtt, 0);
-        assert!(t0.elapsed() < Duration::from_millis(200));
+        let result = probe_wan_once(&wan, 1, &stop, |_| panic!("cancelled probe attempted I/O"));
+        assert_eq!(result, None);
+
+        stop.store(false, Ordering::Relaxed);
+        let mut attempts = 0;
+        let result = probe_wan_once(&wan, 1, &stop, |target| {
+            attempts += 1;
+            assert_eq!(target, wan.targets[1]);
+            stop.store(true, Ordering::Relaxed);
+            None
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, 1);
+
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(
+            probe_wan_once(&wan, 1, &stop, |target| (target == wan.targets[0])
+                .then_some(42)),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn saturated_queue_can_stop_and_preserves_queued_transition() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = AtomicBool::new(false);
+        let update = HealthUpdate {
+            slot: 1,
+            state: LinkState::Down,
+            rtt_us: 0,
+            loss_pct: 100.0,
+        };
+        assert!(publish(&tx, update.clone(), &stop));
+        stop.store(true, Ordering::Relaxed);
+        assert!(!publish(
+            &tx,
+            HealthUpdate {
+                state: LinkState::Up,
+                ..update.clone()
+            },
+            &stop
+        ));
+        assert_eq!(rx.try_recv().unwrap().state, LinkState::Down);
+        drop(rx);
+        assert!(!publish(&tx, update, &stop));
     }
 }

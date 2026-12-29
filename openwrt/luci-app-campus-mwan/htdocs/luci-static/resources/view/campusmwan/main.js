@@ -5,20 +5,20 @@
 'require ui';
 'require poll';
 
-var callStats = rpc.declare({ object: 'luci.campusmwan', method: 'stats', expect: {} });
-var callSetMode = rpc.declare({
+const callStats = rpc.declare({ object: 'luci.campusmwan', method: 'stats', expect: {} });
+const callSetMode = rpc.declare({
 	object: 'luci.campusmwan',
 	method: 'set_mode',
 	params: [ 'mode', 'sticky_mode' ],
 	expect: {}
 });
 
-var callMdStatus = rpc.declare({
+const callMdStatus = rpc.declare({
 	object: 'luci.multidial',
 	method: 'status',
 	expect: {}
 });
-var callMdSaveApply = rpc.declare({
+const callMdSaveApply = rpc.declare({
 	object: 'luci.multidial',
 	method: 'save_and_apply',
 	params: [
@@ -30,7 +30,7 @@ var callMdSaveApply = rpc.declare({
 	expect: {}
 });
 
-var MD_TABS = [
+const MD_TABS = [
 	{
 		id: 'both',
 		label: '同时认证（双通道）',
@@ -48,9 +48,36 @@ var MD_TABS = [
 	}
 ];
 
+function validateDevice(sectionId, value) {
+  if (!value) return true;
+  return (/^[a-zA-Z0-9_.@-]{1,15}$/.test(value) &&
+          !value.includes('..') && !value.startsWith('-') &&
+          !['.', 'all', 'default'].includes(value)) || _('无效的 Linux 网卡名');
+}
+
+function validateTargets(sectionId, value) {
+  const [option] = this.map.lookupOption('probe_mode', sectionId) || [];
+  const mode = option ? option.formvalue(sectionId) : 'tcp';
+  if (!value || mode === 'none') return true;
+  for (const part of value.split(',')) {
+    const target = part.trim();
+    if (!target || /[\s#]/.test(target)) return _('探测目标格式无效');
+    const address = mode === 'http' ?
+        target.replace(/^http:\/\//, '').split('/')[0] : target;
+    const match = address.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
+    if (!match || match[1].split('.').some(o => +o > 255 || /^0\d/.test(o))) {
+      return _('探测目标必须使用 IPv4 地址');
+    }
+    if (match[2] !== undefined && (+match[2] < 1 || +match[2] > 65535)) {
+      return _('端口超出范围 (1-65535)');
+    }
+  }
+  return true;
+}
+
 function fmtRate(bps) {
 	bps = Number(bps) || 0;
-	var mbps = (bps * 8) / 1e6;
+	const mbps = (bps * 8) / 1e6;
 	if (mbps >= 100) return mbps.toFixed(1) + ' Mbps';
 	if (mbps >= 1) return mbps.toFixed(2) + ' Mbps';
 	return ((bps * 8) / 1e3).toFixed(0) + ' Kbps';
@@ -75,9 +102,9 @@ function fmtNum(n) {
 
 function fmtDuration(sec) {
 	sec = Math.max(0, Math.floor(Number(sec) || 0));
-	var h = Math.floor(sec / 3600);
-	var m = Math.floor((sec % 3600) / 60);
-	var s = sec % 60;
+	const h = Math.floor(sec / 3600);
+	const m = Math.floor((sec % 3600) / 60);
+	const s = sec % 60;
 	if (h > 0) return h + 'h ' + m + 'm';
 	if (m > 0) return m + 'm ' + s + 's';
 	return s + 's';
@@ -289,7 +316,8 @@ return view.extend({
 			});
 		};
 
-		var pauseBtn = E('button', {
+		const pauseBtn = E('button', {
+			'type': 'button',
 			'class': 'cbi-button cbi-button-neutral',
 			'click': function() {
 				self._paused = !self._paused;
@@ -330,14 +358,14 @@ return view.extend({
 		var updateUI = function(d, rtt) {
 			d = d || {};
 			var g = d.global || {};
-			var wans = d.wans || [];
+			const wans = Array.isArray(d.wans) ? d.wans : [];
 			var rules = d.rules || {};
 
 			statusPill.className = 'cm-pill ' + (d.running ? 'ok' : 'warn');
 			statusPill.lastChild.textContent = d.running ? ('eBPF 在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 			modePill.textContent = '模式: ' + modeLabel(d.mode);
 			curStickyMode = d.sticky_mode || 'dst';
-			stickyPill.textContent = '粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s || 600) + 's)';
+			stickyPill.textContent = '粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s === 0 ? '不限时' : (d.sticky_timeout_s || 600) + 's') + ')';
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
 
 			kHealth.v.textContent = (g.healthy_wans || 0) + ' / ' + (g.configured_wans || 0);
@@ -411,7 +439,7 @@ return view.extend({
 					frag.appendChild(E('div', { 'class': 'cm-card' }, [
 						E('div', { 'class': 'cm-wan-hd' }, [
 							E('div', {}, [
-								E('span', { 'style': 'font-size:15px;font-weight:700;margin-right:8px;' }, w.name),
+								E('span', { 'style': 'font-size:15px;font-weight:700;margin-right:8px;' }, document.createTextNode(w.name)),
 								E('span', { 'class': 'cm-mono', 'style': 'opacity:.72;' }, w.dev)
 							]),
 							pill
@@ -753,11 +781,12 @@ return view.extend({
 						var pwdInp = E('input', {
 							'type': 'password',
 							'class': 'cm-md-inp',
-							'value': row.password,
 							'placeholder': '密码',
 							'autocomplete': 'new-password',
 							'input': function(ev) { row.password = ev.target.value; updateMdTabBadges(); }
 						});
+						// Avoid retaining a credential in the serialized DOM attribute.
+						pwdInp.value = row.password;
 						var remInp = E('input', {
 							'type': 'text',
 							'class': 'cm-md-remark',
@@ -812,6 +841,8 @@ return view.extend({
 								row.parent_iface = '';
 								usrInp.value = '';
 								pwdInp.value = '';
+								pwdInp.type = 'password';
+								eyeBtn.textContent = '显';
 								remInp.value = '';
 								parentSel.value = '';
 								updateMdTabBadges();
@@ -840,7 +871,7 @@ return view.extend({
 			refreshMdOnly = function() {
 				if (self._mdSaving) return Promise.resolve();
 				return callMdStatus().then(function(cur) {
-					if (!cur || !cur.tabs) return;
+					if (self._mdSaving || !cur || !cur.tabs) return;
 					mdState.summary = cur.summary || mdState.summary;
 					mdState.parent_dev = cur.parent_dev || mdState.parent_dev;
 					if (Array.isArray(cur.available_parents)) mdState.available_parents = cur.available_parents;
@@ -860,7 +891,9 @@ return view.extend({
 							}
 						}
 					});
-				}).catch(function() {});
+				}).catch(() => {
+					mdSummaryEl.textContent = '多拨状态刷新失败，显示上次数据';
+				});
 			};
 
 			var mdTabBar = E('div', { 'class': 'cm-md-tabs' }, MD_TABS.map(function(td) {
@@ -1050,7 +1083,11 @@ return view.extend({
 			self._pollTick++;
 			var p1 = callStats().then(function(data) {
 				updateUI(data || {}, performance.now() - t0);
-			}).catch(function() {});
+			}).catch(() => {
+				statusPill.className = 'cm-pill warn';
+				statusPill.lastChild.textContent = '状态刷新失败，显示上次数据';
+				rttPill.textContent = 'RPC 失败';
+			});
 			if (hasMd && (workspaceTab === 'multidial' || (self._pollTick % 2 === 0))) {
 				return Promise.all([p1, refreshMdOnly()]);
 			}
@@ -1066,9 +1103,9 @@ return view.extend({
 						'基于 br-lan eBPF (TCX / clsact) 的现代 mwan3 替代 · 最多支持 24 条 WAN 出口 · 仅占用 skb->mark 高 6 位 (0xFC000000)，与 ua2f-rs / campus-qos 零冲突共存。')
 				]),
 				E('div', { 'class': 'cm-ctrls' }, [
-					E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function() { switchMode('failover'); } }, '主备容灾'),
-					E('button', { 'class': 'cbi-button cbi-button-action', 'click': function() { switchMode('weighted'); } }, '加权均衡'),
-					E('button', { 'class': 'cbi-button cbi-button-positive', 'click': function() { switchMode('lowest_rtt'); } }, '最低延迟'),
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-apply', 'click': function() { switchMode('failover'); } }, '主备容灾'),
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action', 'click': function() { switchMode('weighted'); } }, '加权均衡'),
+					E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-positive', 'click': function() { switchMode('lowest_rtt'); } }, '最低延迟'),
 					intSel,
 					pauseBtn
 				])
@@ -1103,6 +1140,7 @@ return view.extend({
 		bindPhysSection(s);
 		var o = s.option(form.Flag, 'enabled', _('启用 CampusMWAN eBPF 多线引擎')); o.rmempty = false;
 		o = s.option(form.Value, 'iface', _('挂载 LAN 接口')); o.default = 'br-lan';
+		o.validate = validateDevice;
 		o = s.option(form.ListValue, 'mode', _('默认选路模式'));
 		o.value('failover', _('主备容灾 (按 metric 优先选择最低值健康出口)'));
 		o.value('weighted', _('加权负载均衡 (按 weight 比例分配流量)'));
@@ -1125,9 +1163,10 @@ return view.extend({
 		s.anonymous = false;
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Value, 'device', _('Linux 网卡名（留空自动解析）')); o.placeholder = 'eth1 / pppoe-wan';
+		o.validate = validateDevice;
 		o = s.option(form.Value, 'weight', _('权重')); o.datatype = 'range(1,100)'; o.default = '1';
 		o = s.option(form.Value, 'metric', _('优先级跃点')); o.datatype = 'uinteger'; o.placeholder = '自动递增 (10,20...)';
-		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'range(100,65000)'; o.placeholder = '留空自动分配 (1000+)';
+		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'or(range(100,252),range(256,65000))'; o.placeholder = '留空自动分配 (1000+)';
 		o = s.option(form.ListValue, 'probe_mode', _('探测协议'));
 		o.value('tcp', 'TCP');
 		o.value('icmp', 'ICMP');
@@ -1135,23 +1174,10 @@ return view.extend({
 		o.value('none', '禁用');
 		o.default = 'tcp';
 		o = s.option(form.Value, 'targets', _('探测目标（逗号分隔）')); o.default = '223.5.5.5:443,1.12.12.12:443';
-		o.validate = function(section_id, value) {
-			if (!value)
-				return true;
-			var modeEl = this.map.lookupOption('probe_mode', section_id);
-			var mode = modeEl && modeEl[0] ? modeEl[0].formvalue(section_id) : 'tcp';
-			if (mode === 'http' || mode === 'none')
-				return true;
-			var parts = value.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-			for (var i = 0; i < parts.length; i++) {
-				var m = parts[i].match(/^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})(?::(\d{1,5}))?$/);
-				if (!m || +m[1] > 255 || +m[2] > 255 || +m[3] > 255 || +m[4] > 255)
-					return '探测目标格式无效：' + parts[i];
-				if (m[5] !== undefined && (+m[5] < 1 || +m[5] > 65535))
-					return '端口超出范围 (1-65535)：' + parts[i];
-			}
-			return true;
-		};
+		o.validate = validateTargets;
+		o = s.option(form.Value, 'timeout_ms', _('探测超时 (ms)'));
+		o.datatype = 'range(100,15000)';
+		o.default = '1000';
 		o = s.option(form.Value, 'interval_ms', _('间隔(ms)')); o.datatype = 'range(200,60000)'; o.default = '2000';
 		o = s.option(form.Value, 'down_count', _('离线次数')); o.datatype = 'range(1,20)'; o.default = '3';
 		o = s.option(form.Value, 'up_count', _('恢复次数')); o.datatype = 'range(1,20)'; o.default = '2';

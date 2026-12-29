@@ -24,7 +24,7 @@ const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "MwanScratch defines the value layout of the exported SCRATCH map")]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct MwanScratch {
@@ -124,6 +124,7 @@ fn is_wan_healthy(wan_idx: u32) -> bool {
         return false;
     }
     match WAN_TABLE.get_ptr(wan_idx) {
+        // SAFETY: The bounded slot lookup returned a live WanState in the fixed WAN_TABLE array.
         Some(w) => unsafe { (*w).enabled != 0 && (*w).up != 0 },
         None => false,
     }
@@ -137,6 +138,7 @@ fn select_wan_from_map(mode: u32, hash: u32, wan_count: u32) -> i32 {
     let Some(sched) = WAN_SCHED.get_ptr(0) else {
         return -1;
     };
+    // SAFETY: WAN_SCHED[0] exists for this invocation. Masking by 127 bounds the 128-byte ring index.
     unsafe {
         if mode == MODE_WEIGHTED {
             if (*sched).weighted_valid == 0 {
@@ -165,10 +167,12 @@ fn lookup_lpm_rule(dst_ip_host: u32) -> PolicyRule {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "Retained for the RR_CURSOR map while sticky selection uses deterministic hashing")]
 #[inline(never)]
 fn next_rr_seed(fallback_hash: u32) -> u32 {
     if let Some(ptr) = RR_CURSOR.get_ptr_mut(0) {
+        // SAFETY: RR_CURSOR[0] is an aligned, writable array u32. Volatile access is not atomic across
+        // CPUs.
         unsafe {
             let cur = core::ptr::read_volatile(ptr);
             let next = cur.wrapping_add(1);
@@ -193,9 +197,13 @@ fn sticky_lookup_or_update(
     let wan_count = mode_and_count as u32;
 
     if let Some(entry_ptr) = STICKY_FLOW.get_ptr_mut(&sticky_key) {
+        // SAFETY: The successful LRU lookup gives a typed value pointer for immediate scalar reads.
+        // Concurrent updates may change the pair.
         let (last_ns, prev_wan) = unsafe { ((*entry_ptr).last_seen_ns, (*entry_ptr).wan_idx) };
         if timeout_ns == 0 || now.saturating_sub(last_ns) <= timeout_ns {
             if is_wan_healthy(prev_wan) {
+                // SAFETY: The intervening health check only reads WAN_TABLE. No local sticky-map
+                // mutation invalidated this value pointer.
                 unsafe {
                     (*entry_ptr).last_seen_ns = now;
                 }
@@ -205,9 +213,13 @@ fn sticky_lookup_or_update(
             let next_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
             if next_wan >= 0 {
                 let fwmark = match WAN_TABLE.get_ptr(next_wan as u32) {
+                    // SAFETY: A successful WAN_TABLE lookup yields a fixed array entry containing the
+                    // selected mark.
                     Some(w) => unsafe { (*w).fwmark },
                     None => 0,
                 };
+                // SAFETY: The schedule and WAN lookups do not replace this sticky value. Field writes
+                // are not a transactional update.
                 unsafe {
                     (*entry_ptr).last_seen_ns = now;
                     (*entry_ptr).wan_idx = next_wan as u32;
@@ -221,6 +233,7 @@ fn sticky_lookup_or_update(
     let chosen = select_wan_from_map(eff_mode, sticky_key, wan_count);
     if chosen >= 0 {
         let fwmark = match WAN_TABLE.get_ptr(chosen as u32) {
+            // SAFETY: The lookup succeeded for the chosen index in the fixed WanState array.
             Some(w) => unsafe { (*w).fwmark },
             None => 0,
         };
@@ -239,6 +252,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     let Some(cfg_ptr) = GLOBAL_CFG.get_ptr(0) else {
         return TC_ACT_OK;
     };
+    // SAFETY: GLOBAL_CFG[0] is a live array value. Copy only its integer fields without retaining a
+    // reference.
     let (enabled, default_mode, sticky_mode, sticky_timeout_s, lan_ip, lan_mask, wan_count, flags) = unsafe {
         (
             (*cfg_ptr).enabled,
@@ -256,6 +271,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     }
 
     if (flags & CFG_FLAG_PRESERVE_MARK) != 0
+        // SAFETY: The kernel provides a live __sk_buff with a readable mark for this TC invocation.
         && (unsafe { (*ctx.skb.skb).mark } & MWAN_MARK_MASK) != 0
     {
         return TC_ACT_OK;
@@ -269,6 +285,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         if data + 38 <= data_end {
             // Zero-copy direct packet access (99.9% of linear skbs): zero helper calls, zero memcpy
             let p = data as *const u8;
+            // SAFETY: The data_end check covers offsets 0..=37. Byte loads require no alignment and no
+            // helper moves the packet here.
             unsafe {
                 (
                     u16::from_be_bytes([*p.add(12), *p.add(13)]),
@@ -294,6 +312,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         } else {
             let mut hdr = [0u8; 38];
             let loaded_l4 = if pkt_len >= 38 {
+                // SAFETY: hdr holds 38 writable bytes. The skb helper checks packet bounds and errors
+                // exit before parsing.
                 if unsafe {
                     bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 38)
                 } < 0
@@ -302,6 +322,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
                 }
                 true
             } else {
+                // SAFETY: The helper checks the skb and writes at most 34 of 38 bytes. The port bytes
+                // are skipped on this path.
                 if unsafe {
                     bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 34)
                 } < 0
@@ -339,18 +361,26 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     };
 
     if is_local_or_multicast(src_ip) || is_local_or_multicast(dst_ip) {
+        // SAFETY: The checked GLOBAL_STATS lookup provides this CPU's writable bypass counter
+        // throughout the classifier.
         unsafe { (*gs_ptr).bypassed_local += 1 };
         return TC_ACT_OK;
     }
     if lan_ip != 0 && (src_ip == lan_ip || dst_ip == lan_ip) {
+        // SAFETY: gs_ptr still points to the current CPU's fixed GLOBAL_STATS slot on the router-
+        // address path.
         unsafe { (*gs_ptr).bypassed_local += 1 };
         return TC_ACT_OK;
     }
     if lan_mask != 0 && (src_ip & lan_mask) == (dst_ip & lan_mask) {
+        // SAFETY: The LAN bypass uses the same checked per-CPU counter. No pointer leaves the TC
+        // invocation.
         unsafe { (*gs_ptr).bypassed_local += 1 };
         return TC_ACT_OK;
     }
     if lan_mask != 0 && lan_ip != 0 && (src_ip & lan_mask) != (lan_ip & lan_mask) {
+        // SAFETY: GLOBAL_STATS[0] is per-CPU and remains writable on this early return for non-LAN
+        // sources.
         unsafe { (*gs_ptr).bypassed_local += 1 };
         return TC_ACT_OK;
     }
@@ -361,6 +391,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         } else {
             let mut ports = [0u8; 4];
             let l4_off = (ETH_HDR_LEN + ihl) as u32;
+            // SAFETY: ports has four writable bytes and the helper validates the variable skb offset
+            // before copying.
             if unsafe {
                 bpf_skb_load_bytes(
                     ctx.skb.skb as *const _,
@@ -387,8 +419,11 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     let mut rule = PolicyRule::default();
     if (flags & CFG_FLAG_HAS_CLIENT_RULES) != 0 {
         if let Some(cp) = CLIENT_POLICY.get_ptr(&src_ip) {
+            // SAFETY: Copy the integer-only PolicyRule directly after a successful map lookup, before
+            // any further helper calls.
             rule = unsafe { *cp };
             if rule.action != 0 {
+                // SAFETY: The client lookup cannot invalidate the checked per-CPU GLOBAL_STATS slot.
                 unsafe { (*gs_ptr).client_hits += 1 };
             }
         }
@@ -398,6 +433,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     if rule.action == 0 && (flags & CFG_FLAG_HAS_LPM_RULES) != 0 {
         rule = lookup_lpm_rule(dst_ip);
         if rule.action != 0 {
+            // SAFETY: The trie lookup does not move GLOBAL_STATS[0], which belongs to this CPU.
             unsafe { (*gs_ptr).lpm_hits += 1 };
         }
     }
@@ -409,6 +445,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
             // Strict pin without fallback: preserve pinned WAN mark so traffic never leaks onto another WAN.
             chosen_wan = rule.wan_idx as i32;
         } else {
+            // SAFETY: The WAN health check leaves the current CPU's checked GLOBAL_STATS entry valid.
             unsafe { (*gs_ptr).failover_reroutes += 1 };
         }
     } else if rule.action == RULE_ACTION_MODE {
@@ -425,8 +462,11 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         let sticky_key = compute_sticky_hash(key_mode, proto, src_ip, dst_ip, sport_dport);
         if sticky_mode == STICKY_NONE {
             chosen_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
+            // SAFETY: Reading the schedule does not invalidate the writable per-CPU miss counter.
             unsafe { (*gs_ptr).sticky_misses += 1 };
         } else {
+            // SAFETY: The no-argument monotonic clock helper is available to TC classifiers and takes
+            // no packet pointers.
             let now = unsafe { bpf_ktime_get_ns() };
             let timeout_ns = (sticky_timeout_s as u64).saturating_mul(1_000_000_000);
             let mode_and_count = ((eff_mode as u64) << 32) | (wan_count as u64);
@@ -435,6 +475,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
             let sf = (packed >> 32) as u32;
             chosen_wan = w;
             sticky_flags = sf;
+            // SAFETY: Sticky map operations leave the fixed per-CPU stats array in place. Only this
+            // CPU's counters are updated.
             unsafe {
                 if (sf & 1) != 0 {
                     (*gs_ptr).sticky_hits += 1;
@@ -449,16 +491,20 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     }
 
     if chosen_wan < 0 || (chosen_wan as u32) >= MAX_WANS as u32 {
+        // SAFETY: The checked per-CPU array entry remains live even when no WAN was selected.
         unsafe { (*gs_ptr).no_wan_up += 1 };
         return TC_ACT_OK;
     }
 
     let widx = chosen_wan as u32;
     let fwmark = match WAN_TABLE.get_ptr(widx) {
+        // SAFETY: The slot is in range and the lookup returned its typed WAN_TABLE value.
         Some(w) => unsafe { (*w).fwmark },
         None => return TC_ACT_OK,
     };
 
+    // SAFETY: TC permits reading and writing skb.mark. Both counter pointers come from successful per-
+    // CPU lookups and widx is bounded.
     unsafe {
         let cur_mark = (*ctx.skb.skb).mark;
         (*ctx.skb.skb).mark = (cur_mark & !MWAN_MARK_MASK) | (fwmark & MWAN_MARK_MASK);
@@ -480,7 +526,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
 }
 
 /// Attached to `br-lan` INGRESS via `clsact` (`SchedClassifier`): classifies pre-NAT LAN flows
-/// and stamps policy-routing bits (`0xF000_0000`) onto `skb->mark`.
+/// and stamps policy-routing bits (`0xFC00_0000`) onto `skb->mark`.
 #[classifier]
 pub fn mwan_lan_ingress(ctx: TcContext) -> i32 {
     handle_ipv4(&ctx)

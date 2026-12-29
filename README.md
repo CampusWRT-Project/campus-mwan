@@ -4,7 +4,7 @@ A standalone **Rust + Aya eBPF (`SchedClassifier` — TCX on Linux 6.6+ / `clsac
 
 ## Architecture
 
-```
+```text
 LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
                   │
                   ├─ 1. Bypass local / router / LAN-to-LAN / multicast traffic
@@ -18,16 +18,17 @@ LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
                   Linux FIB (`ip rule fwmark 0x04000000/0xfc000000 lookup 1000..1023`)
                                           │
                                           ▼
-                  Standard nftables/iptables MASQUERADE on WAN1..WAN8
+                  Standard nftables/iptables MASQUERADE on WAN1..WAN24
 ```
 
 ### Why `skb->mark` + Linux FIB instead of `bpf_redirect_neigh`?
 
-`campus-mwan` performs packet classification, LPM CIDR lookup, session stickiness, and atomic failover in eBPF, then hands the chosen WAN slot to standard Linux policy routing (`ip rule fwmark` + per-WAN tables) and `nftables` MASQUERADE. This preserves full conntrack/NAT compatibility, clean coexistence with other `clsact` classifiers, and zero custom ARP/neighbour re-implementation.
+`campus-mwan` performs packet classification, LPM CIDR lookup, session stickiness, and WAN selection in eBPF, then hands the chosen WAN slot to standard Linux policy routing (`ip rule fwmark` + per-WAN tables) and `nftables` MASQUERADE.
+This preserves full conntrack/NAT compatibility, clean coexistence with other `clsact` classifiers, and zero custom ARP/neighbour re-implementation.
 
 ### Coexistence Contract (`skb->mark`)
 
-`campus-mwan` returns `TC_ACT_UNSPEC (-1)` and modifies **only** the top 4 bits of `skb->mark`:
+`campus-mwan` returns `TC_ACT_UNSPEC (-1)` and modifies **only** the top 6 bits of `skb->mark`:
 
 | Component | `skb->mark` Mask | Values | Hook on `br-lan` |
 |---|---|---|---|
@@ -39,43 +40,53 @@ LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
 
 ## Features (v0.1)
 
-- **Up to 24 IPv4 WANs** (`MAX_WANS = 24`, sufficient for 10×2 dual-channel single-line multi-dial) with three routing modes:
-  - `failover`: lowest `metric` among healthy WANs
-  - `weighted`: deterministic hash-based weighted load balancing across healthy WANs
-  - `lowest_rtt`: automatically routes new flows via the healthy WAN with lowest EWMA RTT
-- **Session Stickiness**: 16,384-entry `BPF_MAP_TYPE_LRU_HASH` supporting `dst` (src+dst), `flow` (5-tuple), `src` (per-client), or `none`, with immediate reroute if the pinned WAN goes down.
-- **LPM CIDR & Per-Client Overrides**: kernel `BPF_MAP_TYPE_LPM_TRIE` for destination subnets (e.g., campus intranet, VPN endpoints) and `HashMap` for per-client LAN IP pinning or mode overrides, with configurable `fallback`.
-- **Multi-Protocol Health Prober (`mwan-core`)**: per-WAN lightweight threads using **both** `SO_BINDTODEVICE` and `SO_MARK` supporting `tcp`, `icmp`, and `http` probes, configurable hysteresis (`down_count` / `up_count`), 20-sample sliding-window packet loss, and EWMA RTT pushed into `WAN_TABLE` in <1 ms.
-- **Automatic Route & Rule Management**: manages per-WAN routing tables (`table 1000..1007`), `ip rule pref 900 lookup main suppress_prefixlength 0`, `ip rule pref 1000..1007 fwmark`, loose `rp_filter=2` on WAN devices, and clean teardown on exit.
-- **Zero-Downtime Hot Reload (`SIGHUP`)**: updates `GLOBAL_CFG`, `WAN_TABLE`, `CLIENT_POLICY`, and `POLICY_LPM` in-place without detaching the eBPF program.
-- **OpenWrt & LuCI Integration**: flat UCI config (`/etc/config/campusmwan`), `procd` init script, zero-fork `ucode` rpcd telemetry backend, and live LuCI dashboard.
+* **Up to 24 IPv4 WANs** (`MAX_WANS = 24`, sufficient for 10×2 dual-channel single-line multi-dial) with three routing modes:
+  * `failover`: lowest `metric` among healthy WANs
+  * `weighted`: deterministic hash-based weighted load balancing across healthy WANs
+  * `lowest_rtt`: automatically routes new flows via the healthy WAN with lowest EWMA RTT
+* **Session Stickiness**: 16,384-entry `BPF_MAP_TYPE_LRU_HASH` supporting `dst` (src+dst), `flow` (5-tuple), `src` (per-client), or `none`, with immediate reroute if the pinned WAN goes down.
+* **LPM CIDR & Per-Client Overrides**: kernel `BPF_MAP_TYPE_LPM_TRIE` for destination subnets (e.g., campus intranet, VPN endpoints) and `HashMap` for per-client LAN IP pinning or mode overrides, with configurable `fallback`.
+* **Multi-Protocol Health Prober (`mwan-core`)**: per-WAN lightweight threads using **both** `SO_BINDTODEVICE` and `SO_MARK` supporting `tcp`, `icmp`, and `http` probes, configurable hysteresis (`down_count` / `up_count`), 20-sample sliding-window packet loss, and EWMA RTT updates to `WAN_TABLE`.
+* **Automatic Route & Rule Management**: manages per-WAN routing tables (`table 1000..1023`), `ip rule pref 900 lookup main suppress_prefixlength 0`, `ip rule pref 1000..1023 fwmark`, loose `rp_filter=2` on WAN devices, and clean teardown on exit.
+* **In-place hot reload (`SIGHUP`)**: updates `GLOBAL_CFG`, `WAN_TABLE`, `CLIENT_POLICY`, and `POLICY_LPM` in-place without detaching the eBPF program.
+* **OpenWrt & LuCI Integration**: flat UCI config (`/etc/config/campusmwan`), `procd` init script, zero-fork `ucode` rpcd telemetry backend, and live LuCI dashboard.
 
 ## Building
 
 ### Prerequisites
 
-- Stable Rust toolchain (for `mwan-common`, `mwan-core`, `xtask`)
-- Rust nightly (`nightly-2025-12-01` with `rust-src`) + `bpf-linker` (for `mwan-ebpf`)
+Run the workspace on Linux or in WSL.
+The Aya loader and socket probes require Linux APIs.
+The OpenWrt package includes a prebuilt ELF with the ABI v2 map layouts.
+Rebuild it only when changing the classifier or its shared map layouts.
+
+* Stable Rust toolchain (for `mwan-common`, `mwan-core`, `xtask`)
+* Rust nightly (`nightly-2025-12-01` with `rust-src`) + `bpf-linker` (for `mwan-ebpf`)
 
 ### Commands
 
 ```bash
 # Run workspace unit tests (WAN selection, config parser, health hysteresis, ICMP checksum, /proc/net/route)
 cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Build the eBPF ELF (also copies artifact to openwrt/campus-mwan/files/mwan-ebpf)
+# Optional: rebuild the eBPF ELF (also copies artifact to openwrt/campus-mwan/files/mwan-ebpf)
 cargo run -p xtask -- build-ebpf --release
 
 # Build the userspace daemon
 cargo build -p mwan-core --release
 
-# Run the isolated 3-netns live Linux Dual-WAN E2E test suite (requires root, nft, ip, tc, curl, python3)
-sudo ./scripts/e2e-dual-wan.sh
+# Run on a Linux test host with network namespaces, BPF, bpftool, nft,
+# iproute2, curl, Python 3, and the required bridge, macvlan and netem modules.
+sudo bash scripts/e2e-dual-wan.sh
+sudo bash scripts/e2e-4wan-macvlan.sh
 ```
 
 ## Standalone Linux Usage
 
-Create a policy file (e.g. `/tmp/campus-mwan/policy.conf`):
+Create a private, root-owned directory for policy and telemetry files.
+Save this example as `/tmp/campus-mwan/policy.conf`.
 
 ```ini
 enabled=1
@@ -97,6 +108,19 @@ lpm 10.0.0.0/8 pin wan1 1
 client 192.168.100.50 mode lowest_rtt
 ```
 
+Use a unique name for each WAN and dedicate a separate routing table to it.
+The default IDs are 1000–1023.
+Custom IDs must be in 100–65000, excluding the Linux tables 253–255.
+The daemon flushes its managed tables on shutdown and when they are retired.
+Reserve rule priorities 900, 1000–1023, 1100–1123 and 1150 when route management is enabled.
+Use `--no-route-sync` if another service owns the routing policy.
+
+Probe targets are comma-separated IPv4 addresses with optional ports.
+HTTP targets may include `http://` and a path.
+The prober uses HEAD and accepts status codes 200–399.
+Use `none` to disable probing.
+A sticky timeout of zero disables expiry until eviction or failover.
+
 Run `mwan-core` as root:
 
 ```bash
@@ -108,24 +132,29 @@ sudo target/release/mwan-core \
   --stats-interval-ms 1000
 ```
 
-Send `SIGHUP` to hot-reload policy changes without detaching eBPF:
+Set `MWAN_PID` to the PID of this instance in another terminal.
+Send `SIGHUP` to reload the policy without detaching eBPF.
 
 ```bash
-sudo kill -HUP $(pidof mwan-core)
+sudo kill -HUP "$MWAN_PID"
 ```
 
 ## OpenWrt Packaging
 
-OpenWrt packages live under:
+The OpenWrt build needs the workspace sources and both package directories.
 
-- `openwrt/campus-mwan/` — daemon, prebuilt `mwan-ebpf` ELF, `/etc/config/campusmwan`, `/etc/init.d/campusmwan`
-- `openwrt/luci-app-campus-mwan/` — LuCI client-side view (`Network -> CampusMWAN`), `ucode` rpcd backend, ACL/menu definitions
+* `openwrt/campus-mwan/` — daemon, prebuilt `mwan-ebpf` ELF, `/etc/config/campusmwan`, `/etc/init.d/campusmwan`
+* `openwrt/luci-app-campus-mwan/` — LuCI client-side view (`Network -> CampusMWAN`), `ucode` rpcd backend, ACL/menu definitions
+
+The service is disabled by default.
+Configure the interfaces under Network → CampusMWAN, then enable the service.
+After editing `/etc/config/campusmwan` directly, run `/etc/init.d/campusmwan reload`.
 
 ## Scope & Limitations (v0.1)
 
-- **IPv4 only**: IPv6 multi-WAN policy routing is planned for a future release.
-- **Pre-NAT LAN ingress**: `mwan_lan_ingress` runs on `br-lan` ingress (per-packet classifier; does not classify router-originated traffic unless marked by the caller).
-- **Kernel requirements**: Linux 5.15+ with `clsact` qdisc and BPF `LPM_TRIE` + `LRU_HASH` support (tested on Linux 7.0).
+* **IPv4 only**: IPv6 multi-WAN policy routing is planned for a future release.
+* **Pre-NAT LAN ingress**: `mwan_lan_ingress` runs on `br-lan` ingress (per-packet classifier; does not classify router-originated traffic unless marked by the caller).
+* **Kernel requirements**: Linux 5.15+ with `clsact` qdisc and BPF `LPM_TRIE` + `LRU_HASH` support (tested on Linux 7.0).
 
 ## License
 

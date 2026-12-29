@@ -30,32 +30,32 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 
 MWAN_PID=""
 SRV_PID=""
-TMP_DIR="/tmp/campus-mwan-4wan-e2e"
+TMP_DIR="$(mktemp -d /tmp/campus-mwan-4wan-e2e.XXXXXXXX)"
+created_namespaces=()
+# Keep local test requests inside the namespace, even on hosts with a proxy.
+export NO_PROXY='*' no_proxy='*'
 
 cleanup() {
     set +e
     [ -n "$MWAN_PID" ] && kill -TERM "$MWAN_PID" 2>/dev/null && wait "$MWAN_PID" 2>/dev/null
     [ -n "$SRV_PID" ] && kill -TERM "$SRV_PID" 2>/dev/null && wait "$SRV_PID" 2>/dev/null
-    ip netns del ns_m4_lan 2>/dev/null
-    ip netns del ns_m4_rtr 2>/dev/null
-    ip netns del ns_m4_isp 2>/dev/null
-    rm -rf "$TMP_DIR"
+    local ns
+    for ns in "${created_namespaces[@]}"; do
+        ip netns del "$ns"
+    done
+    rm -rf -- "$TMP_DIR"
 }
 trap cleanup EXIT
 
-rm -rf "$TMP_DIR"
-mkdir -p "$TMP_DIR"
-
+# A name collision aborts setup without deleting an existing namespace.
 for ns in ns_m4_lan ns_m4_rtr ns_m4_isp; do
-    ip netns del "$ns" 2>/dev/null || true
     ip netns add "$ns"
+    created_namespaces+=("$ns")
     ip -n "$ns" link set lo up
 done
 
 # LAN <-> Router bridge
-ip link add v4_lan_c type veth peer name v4_lan_r
-ip link set v4_lan_c netns ns_m4_lan
-ip link set v4_lan_r netns ns_m4_rtr
+ip -n ns_m4_lan link add v4_lan_c type veth peer name v4_lan_r netns ns_m4_rtr
 
 ip -n ns_m4_rtr link add br_m4_lan type bridge
 ip -n ns_m4_rtr link set v4_lan_r master br_m4_lan
@@ -68,9 +68,7 @@ ip -n ns_m4_lan addr add 192.168.210.50/24 dev v4_lan_c
 ip -n ns_m4_lan route add default via 192.168.210.1 dev v4_lan_c
 
 # Single physical WAN wire Router <-> Campus Switch/Gateway (10.9.212.254/24)
-ip link add v4_wan_r type veth peer name v4_wan_i
-ip link set v4_wan_r netns ns_m4_rtr
-ip link set v4_wan_i netns ns_m4_isp
+ip -n ns_m4_rtr link add v4_wan_r type veth peer name v4_wan_i netns ns_m4_isp
 
 ip -n ns_m4_rtr link set v4_wan_r up
 ip -n ns_m4_rtr addr add 10.9.212.10/24 dev v4_wan_r
@@ -81,16 +79,15 @@ ip -n ns_m4_isp addr add 10.9.212.254/24 dev v4_wan_i
 ip -n ns_m4_isp addr add 203.0.113.88/32 dev lo
 
 # Create 4 private macvlans on the single physical parent v4_wan_r (same subnet 10.9.212.0/24)
-DEVS="mdw1 mdm1 mdw2 mdm2"
-IPS="10.9.212.101 10.9.212.102 10.9.212.103 10.9.212.104"
-MACS="00:e0:4c:11:22:01 ac:c1:ee:11:22:02 a4:bb:6d:11:22:03 50:ec:50:11:22:04"
+readonly DEVS=(mdw1 mdm1 mdw2 mdm2)
+readonly IPS=(10.9.212.101 10.9.212.102 10.9.212.103 10.9.212.104)
+readonly MACS=(00:e0:4c:11:22:01 ac:c1:ee:11:22:02 a4:bb:6d:11:22:03 50:ec:50:11:22:04)
 
-set -- $IPS
-for idx in 1 2 3 4; do
-    dev=$(echo $DEVS | cut -d' ' -f$idx)
-    ip_addr=$(echo $IPS | cut -d' ' -f$idx)
-    mac=$(echo $MACS | cut -d' ' -f$idx)
-    metric=$((100 + (idx - 1) * 10))
+for idx in "${!DEVS[@]}"; do
+    dev="${DEVS[idx]}"
+    ip_addr="${IPS[idx]}"
+    mac="${MACS[idx]}"
+    metric=$((100 + idx * 10))
     ip -n ns_m4_rtr link add link v4_wan_r name "$dev" address "$mac" type macvlan mode private
     ip -n ns_m4_rtr link set "$dev" up
     ip -n ns_m4_rtr addr add "${ip_addr}/24" dev "$dev"
@@ -190,15 +187,24 @@ sleep 3.5
 
 # 4. Verify all 4 routing tables (1000..1003 deduplicated), fwmark rules, and from-IP rules
 R_OK=1
-for i in 0 1 2 3; do
+for i in "${!DEVS[@]}"; do
     tbl=$((1000 + i))
-    dev=$(echo $DEVS | cut -d' ' -f$((i + 1)))
-    ip_addr=$(echo $IPS | cut -d' ' -f$((i + 1)))
-    if ! ip -n ns_m4_rtr route show table "$tbl" | grep -q "default via 10.9.212.254 dev $dev"; then
+    dev="${DEVS[i]}"
+    ip_addr="${IPS[i]}"
+    printf -v mark '0x%x' "$(((i + 1) << 26))"
+    if ! ip -n ns_m4_rtr rule show | grep -Fq "fwmark $mark/0xfc000000 lookup $tbl"; then
+        echo "  missing fwmark rule for table $tbl"
+        R_OK=0
+    fi
+    if ! ip -n ns_m4_rtr route show table "$tbl" | grep -Fq "10.9.212.0/24 dev $dev"; then
+        echo "  missing connected subnet in table $tbl"
+        R_OK=0
+    fi
+    if ! ip -n ns_m4_rtr route show table "$tbl" | grep -Fq "default via 10.9.212.254 dev $dev"; then
         echo "  missing default route in table $tbl for $dev"
         R_OK=0
     fi
-    if ! ip -n ns_m4_rtr rule show | grep -q "from $ip_addr lookup $tbl"; then
+    if ! ip -n ns_m4_rtr rule show | grep -Fq "from $ip_addr lookup $tbl"; then
         echo "  missing from $ip_addr lookup $tbl rule"
         R_OK=0
     fi
@@ -249,7 +255,7 @@ pass "All 4 same-subnet macvlans carried balanced flows (120/120) with >100KB re
 
 # 6. Verify clean SIGTERM teardown removes all 4 fwmark + 4 from-IP rules
 kill -TERM "$MWAN_PID"
-wait "$MWAN_PID" || true
+wait "$MWAN_PID" || fail "mwan-core exited unsuccessfully on SIGTERM"
 MWAN_PID=""
 sleep 0.2
 if ! ip -n ns_m4_rtr rule show | grep -qE "0xfc000000|from 10\.9\.212\.10"; then

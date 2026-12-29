@@ -9,13 +9,34 @@ import { cursor } from 'uci';
 const VALID_MODES = { failover: true, weighted: true, lowest_rtt: true };
 const VALID_STICKY = { none: true, flow: true, dst: true, src: true };
 
+function reloadService() {
+  if (system(['/etc/init.d/campusmwan', 'reload']) !== 0)
+    return { ok: false, error: 'service reload failed' };
+  return { ok: true };
+}
+
+function saveChanges(u, sid, options) {
+  if (!sid)
+    return { ok: false, error: 'cannot create UCI section' };
+  for (let key, value in options) {
+    if (!u.set('campusmwan', sid, key, value))
+      return { ok: false, error: 'cannot update UCI option' };
+  }
+  if (!u.commit('campusmwan'))
+    return { ok: false, error: 'cannot commit UCI configuration' };
+  return reloadService();
+}
+
 const methods = {
 	stats: {
 		call: function() {
 			const raw = readfile('/tmp/campus-mwan/mwan_stats.json');
 			let data = null;
 			if (raw) {
-				try { data = json(raw); } catch (e) {}
+				try { data = json(raw); } catch (e) { data = null; }
+				if (type(data) != 'object' || type(data.global) != 'object' ||
+				    type(data.wans) != 'array' || type(data.ts) != 'int')
+					data = null;
 			}
 			const age = data ? (time() - (data.ts ?? 0)) : 999;
 			const running = !!(data && age >= -5 && age < 10);
@@ -50,23 +71,25 @@ const methods = {
 		},
 		call: function(req) {
 			const mode = req.args?.mode ?? '';
-			if (!VALID_MODES[mode])
+			if (VALID_MODES[mode] !== true)
 				return { ok: false, error: 'invalid mode' };
 
 			const sticky = req.args?.sticky_mode ?? '';
-			if (sticky && !VALID_STICKY[sticky])
+			if (sticky && VALID_STICKY[sticky] !== true)
 				return { ok: false, error: 'invalid sticky_mode' };
 
 			const u = cursor();
-			u.load('campusmwan');
-			u.set('campusmwan', 'main', 'mode', mode);
+			if (!u || !u.load('campusmwan'))
+				return { ok: false, error: 'cannot load UCI configuration' };
+			const changes = { mode };
 			if (sticky)
-				u.set('campusmwan', 'main', 'sticky_mode', sticky);
-			u.commit('campusmwan');
-			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
-			const res = { ok: true, mode };
-			if (sticky)
-				res.sticky_mode = sticky;
+				changes.sticky_mode = sticky;
+			const res = saveChanges(u, 'main', changes);
+			if (res.ok) {
+				res.mode = mode;
+				if (sticky)
+					res.sticky_mode = sticky;
+			}
 			return res;
 		}
 	},
@@ -90,7 +113,8 @@ const methods = {
 			const fb = +(req.args?.fallback ?? 1) ? '1' : '0';
 
 			const u = cursor();
-			u.load('campusmwan');
+			if (!u || !u.load('campusmwan'))
+				return { ok: false, error: 'cannot load UCI configuration' };
 			let sid = null;
 			u.foreach('campusmwan', 'rule', (s) => {
 				if (s.type == 'client' && s.match == ip)
@@ -98,22 +122,16 @@ const methods = {
 			});
 			if (!sid)
 				sid = u.add('campusmwan', 'rule');
-			u.set('campusmwan', sid, 'enabled', '1');
-			u.set('campusmwan', sid, 'type', 'client');
-			u.set('campusmwan', sid, 'match', ip);
-			u.set('campusmwan', sid, 'action', 'pin');
-			u.set('campusmwan', sid, 'target', target);
-			u.set('campusmwan', sid, 'fallback', fb);
-			u.commit('campusmwan');
-			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
-			return { ok: true, ip, target, fallback: fb };
+			const res = saveChanges(u, sid, {
+				enabled: '1', type: 'client', match: ip, action: 'pin', target, fallback: fb
+			});
+			return res.ok ? { ok: true, ip, target, fallback: fb } : res;
 		}
 	},
 
 	reload: {
 		call: function() {
-			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
-			return { ok: true };
+			return reloadService();
 		}
 	}
 };

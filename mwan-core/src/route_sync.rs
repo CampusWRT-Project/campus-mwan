@@ -1,11 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
 use mwan_common::MWAN_MARK_MASK;
 
-use crate::config::WanConfig;
+use crate::config::{is_safe_iface_name, LoadedConfig, WanConfig};
+use crate::prober::LinkState;
+
+mod rules;
+use rules::*;
 
 const SUPPRESS_RULE_PREF: u32 = 900;
 const WAN_RULE_PREF_BASE: u32 = 1000;
@@ -16,9 +20,9 @@ const LOCAL_OUT_RULE_PREF: u32 = 1150;
 struct ManagedSlot {
     dev: String,
     table_id: u32,
-    fwmark: u32,
     gateway: Option<Ipv4Addr>,
     wan_ip: Option<Ipv4Addr>,
+    ready: bool,
 }
 
 pub struct RouteManager {
@@ -50,55 +54,22 @@ impl RouteManager {
         self.managed_slots.get(&slot).and_then(|s| s.gateway)
     }
 
-    /// Returns `true` if any enabled non-P2P WAN is still waiting for a DHCP/kernel gateway.
-    /// Allows the main loop to poll routes at 2s until all multi-dial macvlans finish DHCP.
+    /// Retry DHCP discovery and failed route installation at the faster interval.
     pub fn has_unresolved_gateway(&self, wans: &[WanConfig]) -> bool {
-        for wan in wans {
-            if !wan.enabled || is_p2p_dev(&wan.dev) {
-                continue;
-            }
-            if wan.gateway.is_some() {
-                continue;
-            }
-            let resolved = self.managed_slots.get(&wan.slot).and_then(|s| s.gateway);
-            if resolved.is_none() {
-                return true;
-            }
-        }
-        false
+        wans.iter()
+            .any(|wan| wan.enabled && !self.has_route(wan.slot))
     }
 
-    /// One-time startup sweep for orphaned rules/tables left behind by an unclean exit (e.g. SIGKILL).
-    pub fn sweep_orphans(&self, wans: &[WanConfig], manage_routes: bool) {
-        if !manage_routes {
-            return;
-        }
-        let active_slots: BTreeSet<u32> = wans.iter().filter(|w| w.enabled).map(|w| w.slot).collect();
-        let active_tables: BTreeSet<u32> = wans
-            .iter()
-            .filter(|w| w.enabled)
-            .map(|w| w.table_id)
-            .collect();
-        for slot in 0..24u32 {
-            if active_slots.contains(&slot) {
-                continue;
-            }
-            let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
-            let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
-            while run_ip(&["rule", "del", "pref", &fw_pref]) {}
-            while run_ip(&["rule", "del", "pref", &src_pref]) {}
-            let tbl = 1000 + slot;
-            if !active_tables.contains(&tbl) {
-                let _ = run_ip(&["route", "flush", "table", &tbl.to_string()]);
-            }
-        }
+    pub fn has_route(&self, slot: u32) -> bool {
+        self.managed_slots.get(&slot).is_some_and(|s| s.ready)
     }
 
-    /// Synchronizes Linux per-WAN routing tables (`table 1000+slot`), zero-gap `ip rule fwmark`
-    /// + `from <wan_ip>` source rules, connected subnet routes, loose `rp_filter=2`, and
+    /// Synchronizes Linux per-WAN routing tables, `ip rule fwmark`
+    /// and `from <wan_ip>` source rules, connected subnet routes, loose `rp_filter=2`, and
     /// same-subnet `macvlan` ARP isolation (`arp_ignore=1`, `arp_announce=2`, `arp_filter=1`).
-    pub fn sync_routes(&mut self, wans: &[WanConfig], manage_routes: bool) {
-        if !manage_routes {
+    pub fn sync_routes(&mut self, cfg: &LoadedConfig) {
+        let wans = &cfg.wans;
+        if !cfg.manage_routes {
             if !self.managed_slots.is_empty()
                 || self.installed_suppress
                 || self.local_out_table.is_some()
@@ -116,13 +87,42 @@ impl RouteManager {
         // loads asynchronously 20-60s after boot (e.g. IPQ50xx nss-dwmac-up).
         sync_ecm_mwan3_compat();
 
-        let existing_rules = read_ip_rules();
+        let Some(existing_rules) = read_ip_rules() else {
+            return;
+        };
+        // Retire only tables identified by our slot, mark and mask, or tracked
+        // in memory. Remove them before a reload can reuse the same table.
+        let mut previous = managed_rules(&existing_rules);
+        if !previous.is_empty() && has_suppress_rule(&existing_rules, SUPPRESS_RULE_PREF) {
+            self.installed_suppress = true;
+        }
+        previous.extend(
+            self.managed_slots
+                .iter()
+                .map(|(&slot, w)| (slot, w.table_id)),
+        );
+        for (slot, table) in previous {
+            let next = wans.iter().find(|w| w.enabled && w.slot == slot);
+            if next.is_some_and(|w| w.table_id == table) {
+                if let Some(old) = self.managed_slots.get(&slot) {
+                    if next.is_some_and(|w| old.dev != w.dev) {
+                        self.defunct_ecm_for_wan(&old.dev);
+                        run_ip(&["route", "flush", "table", &table.to_string()]);
+                    }
+                }
+                continue;
+            }
+            if let Some(old) = self.managed_slots.remove(&slot) {
+                self.defunct_ecm_for_wan(&old.dev);
+            }
+            remove_slot_rules(&existing_rules, slot, table);
+            run_ip(&["route", "flush", "table", &table.to_string()]);
+        }
 
         // Ensure connected/static routes in `main` win over fwmark policy rules, while
         // default route (prefix length 0) falls through to per-WAN fwmark tables.
         if !has_suppress_rule(&existing_rules, SUPPRESS_RULE_PREF) {
             let pref_s = SUPPRESS_RULE_PREF.to_string();
-            let _ = run_ip(&["rule", "del", "pref", &pref_s]);
             if run_ip(&[
                 "rule",
                 "add",
@@ -135,18 +135,20 @@ impl RouteManager {
             ]) {
                 self.installed_suppress = true;
             }
-        } else {
-            self.installed_suppress = true;
         }
 
-        let proc_route = fs::read_to_string("/proc/net/route").unwrap_or_default();
-        let mut active_slots = BTreeSet::new();
+        let proc_route = match fs::read_to_string("/proc/net/route") {
+            Ok(routes) => routes,
+            Err(e) => {
+                eprintln!("campus-mwan: read /proc/net/route failed: {e}");
+                return;
+            }
+        };
 
         for wan in wans {
             if !wan.enabled {
                 continue;
             }
-            active_slots.insert(wan.slot);
             set_wan_iface_sysctls(&wan.dev);
 
             let gw = wan
@@ -165,19 +167,19 @@ impl RouteManager {
                         "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "src", &ip_s,
                         "table", &tbl,
                     ]) {
-                        let _ = run_ip(&[
+                        run_ip(&[
                             "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "table",
                             &tbl,
                         ]);
                     }
                 } else {
-                    let _ = run_ip(&[
+                    run_ip(&[
                         "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "table", &tbl,
                     ]);
                 }
             }
 
-            if let Some(gw_ip) = gw {
+            let ready = if let Some(gw_ip) = gw {
                 let gw_s = gw_ip.to_string();
                 let mut ok = false;
                 if let Some(ip) = wan_ip {
@@ -193,28 +195,31 @@ impl RouteManager {
                         "table", &tbl,
                     ]);
                 }
-                if !ok {
-                    let _ = run_ip(&[
-                        "route", "replace", "default", "via", &gw_s, "dev", &wan.dev, "table",
-                        &tbl,
-                    ]);
-                }
-                let _ = run_ip(&[
-                    "route", "del", "unreachable", "default", "metric", "65535", "table", &tbl,
-                ]);
+                ok || run_ip(&[
+                    "route", "replace", "default", "via", &gw_s, "dev", &wan.dev, "table", &tbl,
+                ])
             } else if is_p2p_dev(&wan.dev) {
-                // Point-to-point / PPPoE / WireGuard WANs legitimately have no L3 gateway IP.
-                let _ = run_ip(&[
+                run_ip(&[
                     "route", "replace", "default", "dev", &wan.dev, "table", &tbl,
-                ]);
-                let _ = run_ip(&[
-                    "route", "del", "unreachable", "default", "metric", "65535", "table", &tbl,
+                ])
+            } else {
+                false
+            };
+            if ready {
+                run_ip(&[
+                    "route",
+                    "del",
+                    "unreachable",
+                    "default",
+                    "metric",
+                    "65535",
+                    "table",
+                    &tbl,
                 ]);
             } else {
                 // Prevent fwmark lookups for an unresolved/down non-P2P WAN table from
                 // falling through to `main` (which would leak pinned traffic onto another WAN).
-                let _ = run_ip(&["route", "del", "default", "metric", "0", "table", &tbl]);
-                let _ = run_ip(&[
+                run_ip(&[
                     "route",
                     "replace",
                     "unreachable",
@@ -224,67 +229,35 @@ impl RouteManager {
                     "table",
                     &tbl,
                 ]);
+                run_ip(&["route", "del", "default", "metric", "0", "table", &tbl]);
             }
 
             let fw_pref_u32 = WAN_RULE_PREF_BASE + wan.slot;
-            let prev = self.managed_slots.get(&wan.slot);
-            let fw_rule_ok = prev.is_some_and(|p| p.table_id == wan.table_id && p.fwmark == wan.fwmark)
-                && has_fwmark_rule(&existing_rules, fw_pref_u32, wan.fwmark, wan.table_id);
-            if !fw_rule_ok {
-                let pref = fw_pref_u32.to_string();
-                let mark_spec = format!("{:#x}/{:#x}", wan.fwmark, MWAN_MARK_MASK);
-                while run_ip(&["rule", "del", "pref", &pref]) {}
-                let _ = run_ip(&[
-                    "rule", "add", "pref", &pref, "fwmark", &mark_spec, "lookup", &tbl,
-                ]);
-            }
-
-            let src_pref_u32 = WAN_SRC_RULE_PREF_BASE + wan.slot;
-            if let Some(ip) = wan_ip {
-                let src_rule_ok =
-                    prev.is_some_and(|p| p.table_id == wan.table_id && p.wan_ip == Some(ip))
-                        && has_src_rule(&existing_rules, src_pref_u32, ip, wan.table_id);
-                if !src_rule_ok {
-                    let pref = src_pref_u32.to_string();
-                    let from_spec = format!("{ip}/32");
-                    while run_ip(&["rule", "del", "pref", &pref]) {}
-                    let _ = run_ip(&[
-                        "rule", "add", "pref", &pref, "from", &from_spec, "lookup", &tbl,
+            let fw_rule_ok =
+                has_fwmark_rule(&existing_rules, fw_pref_u32, wan.fwmark, wan.table_id)
+                    || run_ip(&[
+                        "rule",
+                        "add",
+                        "pref",
+                        &fw_pref_u32.to_string(),
+                        "fwmark",
+                        &format!("{:#x}/{:#x}", wan.fwmark, MWAN_MARK_MASK),
+                        "lookup",
+                        &tbl,
                     ]);
-                }
-            } else if prev.is_some_and(|p| p.wan_ip.is_some()) {
-                let pref = src_pref_u32.to_string();
-                while run_ip(&["rule", "del", "pref", &pref]) {}
-            }
+            let src_pref = WAN_SRC_RULE_PREF_BASE + wan.slot;
+            sync_source_rule(&existing_rules, src_pref, wan.table_id, wan_ip);
 
             self.managed_slots.insert(
                 wan.slot,
                 ManagedSlot {
                     dev: wan.dev.clone(),
                     table_id: wan.table_id,
-                    fwmark: wan.fwmark,
-                    gateway: gw,
+                    gateway: gw.filter(|_| ready && fw_rule_ok),
                     wan_ip,
+                    ready: ready && fw_rule_ok,
                 },
             );
-        }
-
-        // Remove stale slots from previous config
-        let stale: Vec<u32> = self
-            .managed_slots
-            .keys()
-            .copied()
-            .filter(|s| !active_slots.contains(s))
-            .collect();
-        for slot in stale {
-            if let Some(old) = self.managed_slots.remove(&slot) {
-                self.defunct_ecm_for_wan(&old.dev);
-                let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
-                let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
-                while run_ip(&["rule", "del", "pref", &fw_pref]) {}
-                while run_ip(&["rule", "del", "pref", &src_pref]) {}
-                let _ = run_ip(&["route", "flush", "table", &old.table_id.to_string()]);
-            }
         }
     }
 
@@ -293,36 +266,39 @@ impl RouteManager {
     /// Runs AFTER `pref 900` (connected subnets), `1000+slot` (fwmark auth), and `1100+slot`
     /// (`from <wan_ip>` health prober), and BEFORE `main` (which may have an unauthenticated
     /// parent `wan` default route in single-line macvlan multi-dial setups).
-    pub fn sync_local_out_rule(
-        &mut self,
-        wans: &[WanConfig],
-        runtime_up: &[bool],
-        manage_routes: bool,
-    ) {
-        if !manage_routes {
+    pub fn sync_local_out_rule(&mut self, cfg: &LoadedConfig, runtime_up: &[LinkState]) {
+        if !cfg.manage_routes {
             return;
         }
-        let target = pick_local_out_table(wans, runtime_up, &self.managed_slots);
+        let target = pick_local_out_table(&cfg.wans, runtime_up, &self.managed_slots);
+        let Some(existing) = read_ip_rules() else {
+            return;
+        };
         let pref = LOCAL_OUT_RULE_PREF.to_string();
-        match target {
-            Some(tbl) => {
-                let existing = read_ip_rules();
-                if self.local_out_table == Some(tbl)
-                    && has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, tbl)
-                {
-                    return;
-                }
-                while run_ip(&["rule", "del", "pref", &pref]) {}
-                let tbl_s = tbl.to_string();
-                if run_ip(&["rule", "add", "pref", &pref, "iif", "lo", "lookup", &tbl_s]) {
-                    self.local_out_table = Some(tbl);
-                }
+        // Recover a stale local-output rule left by a previous instance even
+        // when the new target is None. Restrict removal to our own tables.
+        for slot in self.managed_slots.values() {
+            if target != Some(slot.table_id)
+                && has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, slot.table_id)
+            {
+                remove_local_rule(slot.table_id);
             }
-            None => {
-                if self.local_out_table.is_some() {
-                    while run_ip(&["rule", "del", "pref", &pref]) {}
-                    self.local_out_table = None;
-                }
+        }
+        self.local_out_table = None;
+        if let Some(table) = target {
+            if has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, table)
+                || run_ip(&[
+                    "rule",
+                    "add",
+                    "pref",
+                    &pref,
+                    "iif",
+                    "lo",
+                    "lookup",
+                    &table.to_string(),
+                ])
+            {
+                self.local_out_table = Some(table);
             }
         }
     }
@@ -335,11 +311,9 @@ impl RouteManager {
             return;
         }
         let by_iface = std::path::Path::new("/proc/sys/net/ecm/defunct_by_iface");
-        if by_iface.exists() {
-            if fs::write(by_iface, format!("{dev}\n")).is_ok() {
-                eprintln!("campus-mwan: defuncted NSS/ECM hardware flows on {dev} (defunct_by_iface)");
-                return;
-            }
+        if by_iface.exists() && fs::write(by_iface, format!("{dev}\n")).is_ok() {
+            eprintln!("campus-mwan: defuncted NSS/ECM hardware flows on {dev} (defunct_by_iface)");
+            return;
         }
         let by_mac = std::path::Path::new("/proc/sys/net/ecm/defunct_by_mac");
         if by_mac.exists() {
@@ -363,57 +337,64 @@ impl RouteManager {
     pub fn flush_conntrack_for_wan(&self, dev: &str) {
         if let Some(wan_ip) = discover_iface_ipv4(dev) {
             let ip_s = wan_ip.to_string();
-            let _ = Command::new("conntrack")
+            match Command::new("conntrack")
                 .args(["-D", "--reply-dst", &ip_s])
-                .output();
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => eprintln!(
+                    "campus-mwan: conntrack for {dev} exited with {}",
+                    out.status
+                ),
+                Err(e) => eprintln!("campus-mwan: conntrack for {dev} failed: {e}"),
+            }
         }
     }
 
     /// Cleanly removes all `campus-mwan`-managed `ip rule` and routing table entries.
     pub fn cleanup(&mut self) {
-        if self.local_out_table.is_some() {
-            let pref = LOCAL_OUT_RULE_PREF.to_string();
-            while run_ip(&["rule", "del", "pref", &pref]) {}
-            self.local_out_table = None;
+        if let Some(table) = self.local_out_table.take() {
+            remove_local_rule(table);
         }
         if self.installed_suppress {
-            let pref = SUPPRESS_RULE_PREF.to_string();
-            while run_ip(&["rule", "del", "pref", &pref]) {}
+            run_ip(&[
+                "rule",
+                "del",
+                "pref",
+                &SUPPRESS_RULE_PREF.to_string(),
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ]);
             self.installed_suppress = false;
         }
-        let slots: Vec<(u32, u32, String)> = self
-            .managed_slots
-            .iter()
-            .map(|(&s, m)| (s, m.table_id, m.dev.clone()))
-            .collect();
-        self.managed_slots.clear();
-        for (slot, tbl_id, dev) in slots {
-            self.defunct_ecm_for_wan(&dev);
-            let fw_pref = (WAN_RULE_PREF_BASE + slot).to_string();
-            let src_pref = (WAN_SRC_RULE_PREF_BASE + slot).to_string();
-            while run_ip(&["rule", "del", "pref", &fw_pref]) {}
-            while run_ip(&["rule", "del", "pref", &src_pref]) {}
-            let _ = run_ip(&["route", "flush", "table", &tbl_id.to_string()]);
+        for (slot, wan) in std::mem::take(&mut self.managed_slots) {
+            self.defunct_ecm_for_wan(&wan.dev);
+            remove_mark_rule(slot, wan.table_id);
+            if let Some(ip) = wan.wan_ip {
+                remove_source_rule(WAN_SRC_RULE_PREF_BASE + slot, wan.table_id, ip);
+            }
+            run_ip(&["route", "flush", "table", &wan.table_id.to_string()]);
         }
     }
 }
 
 fn run_ip(args: &[&str]) -> bool {
-    Command::new("ip")
-        .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn read_ip_rules() -> String {
-    Command::new("ip")
-        .args(["-4", "rule", "show"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    match Command::new("ip").arg("-4").args(args).output() {
+        Ok(out) if out.status.success() => return true,
+        // Deleting a route that has already disappeared is normal during DHCP changes.
+        Ok(out)
+            if args.get(1) == Some(&"del")
+                && String::from_utf8_lossy(&out.stderr).contains("No such") => {}
+        Ok(out) => eprintln!(
+            "campus-mwan: ip {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => eprintln!("campus-mwan: cannot run ip {}: {e}", args.join(" ")),
+    }
+    false
 }
 
 pub fn is_p2p_dev(dev: &str) -> bool {
@@ -426,49 +407,9 @@ pub fn is_p2p_dev(dev: &str) -> bool {
         || dev.starts_with("singtun")
 }
 
-fn has_suppress_rule(rules: &str, pref: u32) -> bool {
-    let prefix = format!("{pref}:");
-    rules.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with(&prefix) && t.contains("lookup main") && t.contains("suppress_prefixlength 0")
-    })
-}
-
-fn has_fwmark_rule(rules: &str, pref: u32, fwmark: u32, table_id: u32) -> bool {
-    let prefix = format!("{pref}:");
-    let mark_tok = format!("fwmark {fwmark:#x}/{MWAN_MARK_MASK:#x}");
-    let tbl_tok = format!("lookup {table_id}");
-    rules.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with(&prefix) && t.contains(&mark_tok) && t.contains(&tbl_tok)
-    })
-}
-
-fn has_src_rule(rules: &str, pref: u32, wan_ip: Ipv4Addr, table_id: u32) -> bool {
-    let prefix = format!("{pref}:");
-    let from_host = format!("from {wan_ip} ");
-    let from_cidr = format!("from {wan_ip}/32 ");
-    let tbl_tok = format!("lookup {table_id}");
-    rules.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with(&prefix)
-            && (t.contains(&from_host) || t.contains(&from_cidr))
-            && t.contains(&tbl_tok)
-    })
-}
-
-fn has_local_out_rule(rules: &str, pref: u32, table_id: u32) -> bool {
-    let prefix = format!("{pref}:");
-    let tbl_tok = format!("lookup {table_id}");
-    rules.lines().any(|line| {
-        let t = line.trim_start();
-        t.starts_with(&prefix) && t.contains("iif lo") && t.contains(&tbl_tok)
-    })
-}
-
 fn pick_local_out_table(
     wans: &[WanConfig],
-    runtime_up: &[bool],
+    runtime_up: &[LinkState],
     managed_slots: &BTreeMap<u32, ManagedSlot>,
 ) -> Option<u32> {
     let mut best: Option<(u32, u32, u32)> = None; // (metric, slot, table_id)
@@ -476,21 +417,19 @@ fn pick_local_out_table(
         if !wan.enabled {
             continue;
         }
-        let is_up = runtime_up.get(idx).copied().unwrap_or(false);
+        let is_up = runtime_up.get(idx).is_some_and(|s| s.is_up());
         if !is_up {
             continue;
         }
-        let has_route = is_p2p_dev(&wan.dev)
-            || wan.gateway.is_some()
-            || managed_slots
-                .get(&wan.slot)
-                .and_then(|s| s.gateway)
-                .is_some();
+        let has_route = managed_slots.get(&wan.slot).map_or_else(
+            || is_p2p_dev(&wan.dev) || wan.gateway.is_some(),
+            |slot| slot.ready,
+        );
         if !has_route {
             continue;
         }
         let key = (wan.metric, wan.slot, wan.table_id);
-        if best.map_or(true, |b| (key.0, key.1) < (b.0, b.1)) {
+        if best.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
             best = Some(key);
         }
     }
@@ -501,13 +440,21 @@ fn set_global_multiwan_arp_sysctls() {
     // Prevent ARP flux on same-subnet macvlan / multi-WAN setups so upstream switches
     // and campus BRAS gateways never bind WAN3+'s IP to WAN1's MAC address.
     for scope in ["all", "default"] {
-        let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{scope}/arp_ignore"), b"1\n");
-        let _ = fs::write(
-            format!("/proc/sys/net/ipv4/conf/{scope}/arp_announce"),
-            b"2\n",
-        );
-        let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{scope}/arp_filter"), b"1\n");
+        set_arp_sysctls(scope);
     }
+}
+
+fn write_sysctl(scope: &str, key: &str, value: &[u8]) {
+    let path = format!("/proc/sys/net/ipv4/conf/{scope}/{key}");
+    if let Err(e) = fs::write(&path, value) {
+        eprintln!("campus-mwan: write {path} failed: {e}");
+    }
+}
+
+fn set_arp_sysctls(scope: &str) {
+    write_sysctl(scope, "arp_ignore", b"1\n");
+    write_sysctl(scope, "arp_announce", b"2\n");
+    write_sysctl(scope, "arp_filter", b"1\n");
 }
 
 /// Ensures Qualcomm NSS/ECM respects `skb->mark` + source IP during route lookup so
@@ -519,16 +466,6 @@ fn sync_ecm_mwan3_compat() {
             eprintln!("campus-mwan: enabled net.ecm.mwan3_enable=1 for NSS/ECM policy routing");
         }
     }
-}
-
-fn is_safe_iface_name(dev: &str) -> bool {
-    !dev.is_empty()
-        && dev.len() <= 15
-        && !dev.contains('/')
-        && !dev.contains("..")
-        && dev
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
 }
 
 fn is_valid_mac_str(mac: &str) -> bool {
@@ -549,23 +486,17 @@ fn is_valid_mac_str(mac: &str) -> bool {
 }
 
 fn set_wan_iface_sysctls(dev: &str) {
-    if dev.is_empty() || dev.contains('/') || dev.contains("..") {
-        return;
+    if is_safe_iface_name(dev) {
+        write_sysctl(dev, "rp_filter", b"2\n");
+        set_arp_sysctls(dev);
     }
-    let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/rp_filter"), b"2\n");
-    let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/arp_ignore"), b"1\n");
-    let _ = fs::write(
-        format!("/proc/sys/net/ipv4/conf/{dev}/arp_announce"),
-        b"2\n",
-    );
-    let _ = fs::write(format!("/proc/sys/net/ipv4/conf/{dev}/arp_filter"), b"1\n");
 }
 
 pub fn parse_gateway_from_proc_route(content: &str, dev: &str) -> Option<Ipv4Addr> {
     let mut best: Option<(u32, Ipv4Addr)> = None;
     for line in content.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 7 {
+        if cols.len() < 8 || cols[7] != "00000000" {
             continue;
         }
         if cols[0] != dev {
@@ -580,10 +511,12 @@ pub fn parse_gateway_from_proc_route(content: &str, dev: &str) -> Option<Ipv4Add
         if (flags & 0x3) != 0x3 {
             continue;
         }
-        let gw_raw = u32::from_str_radix(cols[2], 16).ok()?;
+        let (Ok(gw_raw), Ok(metric)) = (u32::from_str_radix(cols[2], 16), cols[6].parse::<u32>())
+        else {
+            continue;
+        };
         let gw = Ipv4Addr::from(gw_raw.to_ne_bytes());
-        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
-        if best.map_or(true, |(bm, _)| metric < bm) {
+        if best.is_none_or(|(bm, _)| metric < bm) {
             best = Some((metric, gw));
         }
     }
@@ -614,7 +547,7 @@ pub fn parse_connected_routes_from_proc_route(content: &str, dev: &str) -> Vec<(
             continue;
         }
         let plen = mask_host.leading_ones();
-        // Skip non-contiguous masks or /32 host routes
+        // Skip non-contiguous masks (including /32 host routes is valid)
         if plen == 0 || plen > 32 || (plen < 32 && (mask_host << plen) != 0) {
             continue;
         }
@@ -629,10 +562,10 @@ pub fn parse_connected_routes_from_proc_route(content: &str, dev: &str) -> Vec<(
 #[cfg(target_os = "linux")]
 fn discover_iface_ipv4(dev: &str) -> Option<Ipv4Addr> {
     use std::ffi::CString;
-    use std::mem;
 
     let cdev = CString::new(dev).ok()?;
     let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: ifaddrs is a writable out-pointer, freed once below only on success.
     if unsafe { libc::getifaddrs(&mut ifaddrs) } != 0 || ifaddrs.is_null() {
         return None;
     }
@@ -640,19 +573,23 @@ fn discover_iface_ipv4(dev: &str) -> Option<Ipv4Addr> {
     let mut found = None;
     let mut cur = ifaddrs;
     while !cur.is_null() {
+        // SAFETY: cur is a non-null node of the still-owned getifaddrs list.
         let ifa = unsafe { &*cur };
         if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: Both non-null names are NUL-terminated and alive through strcmp.
             let name_match = unsafe { libc::strcmp(ifa.ifa_name, cdev.as_ptr()) == 0 };
+            // SAFETY: The non-null address contains at least the common sockaddr family field.
             let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
             if name_match && family == libc::AF_INET {
-                let sa = unsafe { *(ifa.ifa_addr as *const libc::sockaddr_in) };
-                let _ = mem::size_of_val(&sa);
-                found = Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)));
+                // SAFETY: AF_INET selects sockaddr_in. Read only the initialized address field.
+                let addr = unsafe { (*ifa.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr };
+                found = Some(Ipv4Addr::from(u32::from_be(addr)));
                 break;
             }
         }
         cur = ifa.ifa_next;
     }
+    // SAFETY: This is the original successful list head and no node is accessed after free.
     unsafe {
         libc::freeifaddrs(ifaddrs);
     }
@@ -761,11 +698,20 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
             make_wan(1, "mdm2", 110, Some(Ipv4Addr::new(10, 9, 212, 254))),
         ];
         let slots = BTreeMap::new();
-        assert_eq!(pick_local_out_table(&wans, &[true, true], &slots), Some(1000));
+        assert_eq!(
+            pick_local_out_table(&wans, &[LinkState::Up, LinkState::Up], &slots),
+            Some(1000)
+        );
         // Fails over router-local NTP/prober traffic to mdm2 when mdw1 is down
-        assert_eq!(pick_local_out_table(&wans, &[false, true], &slots), Some(1001));
+        assert_eq!(
+            pick_local_out_table(&wans, &[LinkState::Down, LinkState::Up], &slots),
+            Some(1001)
+        );
         // Returns None when all WANs are down
-        assert_eq!(pick_local_out_table(&wans, &[false, false], &slots), None);
+        assert_eq!(
+            pick_local_out_table(&wans, &[LinkState::Down, LinkState::Down], &slots),
+            None
+        );
     }
 
     #[test]
@@ -782,5 +728,17 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         assert!(!is_valid_mac_str("00:00:00:00:00:00"));
         assert!(!is_valid_mac_str("00:e0:4c:6a:ad"));
         assert!(!is_valid_mac_str("00-e0-4c-6a-ad-b1"));
+    }
+
+    #[test]
+    fn ignores_invalid_rows_and_nondefault_zero_prefix_routes() {
+        let routes = "header\n\
+            eth1 00000000 invalid 0003 0 0 1 00000000\n\
+            eth1 00000000 0201630A 0003 0 0 2 00000080\n\
+            eth1 00000000 0101630A 0003 0 0 3 00000000\n";
+        assert_eq!(
+            parse_gateway_from_proc_route(routes, "eth1"),
+            Some(Ipv4Addr::new(10, 99, 1, 1))
+        );
     }
 }

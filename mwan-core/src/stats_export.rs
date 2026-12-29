@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -9,19 +9,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use mwan_common::{GlobalCounters, WanCounters, MWAN_EBPF_ABI_VERSION};
 
 use crate::config::{mode_name, sticky_name, LoadedConfig};
+use crate::prober::LinkState;
 
 #[derive(Clone, Debug)]
 pub struct WanRuntimeState {
-    pub up: bool,
+    pub state: LinkState,
     pub rtt_us: u32,
     pub loss_pct: f64,
     pub last_change: Instant,
 }
 
 impl WanRuntimeState {
-    pub fn new(up: bool) -> Self {
+    pub fn new(state: LinkState) -> Self {
         Self {
-            up,
+            state,
             rtt_us: 0,
             loss_pct: 0.0,
             last_change: Instant::now(),
@@ -34,7 +35,8 @@ struct PrevWanCounters {
     wan_pkts: u64,
     dev_rx_bytes: u64,
     dev_tx_bytes: u64,
-    dev_initialized: bool,
+    dev: String,
+    slot: u32,
 }
 
 pub struct StatsExporter {
@@ -46,7 +48,7 @@ pub struct StatsExporter {
 }
 
 impl StatsExporter {
-    pub fn new(_wan_count: usize) -> Self {
+    pub fn new() -> Self {
         let now = Instant::now();
         Self {
             start: now,
@@ -64,8 +66,7 @@ impl StatsExporter {
         cfg: &LoadedConfig,
         runtime: &[WanRuntimeState],
         gateways: &[Option<Ipv4Addr>],
-        g: &GlobalCounters,
-        wans: &[WanCounters],
+        (g, wans): (&GlobalCounters, &[WanCounters]),
     ) -> Result<(), String> {
         let now = Instant::now();
         let dt_s = now.duration_since(self.last_tick).as_secs_f64();
@@ -89,9 +90,11 @@ impl StatsExporter {
         for wc in &cfg.wans {
             let cur_rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
             let cur_tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
-            let prev = self.prev_by_name.get(&wc.name);
-            let (rx_bps, tx_bps) = if valid_dt && prev.is_some_and(|p| p.dev_initialized) {
-                let p = prev.unwrap();
+            let prev = self
+                .prev_by_name
+                .get(&wc.name)
+                .filter(|p| p.dev == wc.dev && p.slot == wc.slot);
+            let (rx_bps, tx_bps) = if let Some(p) = prev.filter(|_| valid_dt) {
                 (
                     (cur_rx.saturating_sub(p.dev_rx_bytes) as f64 / dt_s) as u64,
                     (cur_tx.saturating_sub(p.dev_tx_bytes) as f64 / dt_s) as u64,
@@ -102,20 +105,19 @@ impl StatsExporter {
             total_dev_rx_bps = total_dev_rx_bps.saturating_add(rx_bps);
             total_dev_tx_bps = total_dev_tx_bps.saturating_add(tx_bps);
             dev_stats.push((cur_rx, cur_tx, rx_bps, tx_bps));
-            if valid_dt || prev.is_none_or(|p| !p.dev_initialized) {
-                let entry = self
-                    .prev_by_name
-                    .entry(wc.name.clone())
-                    .or_insert(PrevWanCounters {
-                        wan_bytes: 0,
-                        wan_pkts: 0,
+            if prev.is_none() {
+                let cnt = wans.get(wc.slot as usize).copied().unwrap_or_default();
+                self.prev_by_name.insert(
+                    wc.name.clone(),
+                    PrevWanCounters {
+                        wan_bytes: cnt.bytes,
+                        wan_pkts: cnt.pkts,
                         dev_rx_bytes: cur_rx,
                         dev_tx_bytes: cur_tx,
-                        dev_initialized: true,
-                    });
-                entry.dev_rx_bytes = cur_rx;
-                entry.dev_tx_bytes = cur_tx;
-                entry.dev_initialized = true;
+                        dev: wc.dev.clone(),
+                        slot: wc.slot,
+                    },
+                );
             }
         }
         self.prev_by_name
@@ -130,7 +132,7 @@ impl StatsExporter {
             .wans
             .iter()
             .enumerate()
-            .filter(|(i, w)| w.enabled && runtime.get(*i).map_or(false, |r| r.up))
+            .filter(|(i, w)| w.enabled && runtime.get(*i).is_some_and(|r| r.state.is_up()))
             .count();
 
         let mut json = String::with_capacity(2048);
@@ -140,7 +142,10 @@ impl StatsExporter {
         json.push_str(&format!("\"abi_version\":{MWAN_EBPF_ABI_VERSION},"));
         json.push_str(&format!("\"iface\":\"{}\",", escape_json(iface)));
         json.push_str(&format!("\"enabled\":{},", cfg.global.enabled != 0));
-        json.push_str(&format!("\"mode\":\"{}\",", mode_name(cfg.global.default_mode)));
+        json.push_str(&format!(
+            "\"mode\":\"{}\",",
+            mode_name(cfg.global.default_mode)
+        ));
         json.push_str(&format!(
             "\"sticky_mode\":\"{}\",",
             sticky_name(cfg.global.sticky_mode)
@@ -204,10 +209,12 @@ impl StatsExporter {
                 .or(wc.gateway)
                 .map(|ip| ip.to_string())
                 .unwrap_or_default();
-            let up = rt.map_or(false, |r| r.up);
+            let up = rt.is_some_and(|r| r.state.is_up());
             let rtt_ms = rt.map(|r| r.rtt_us as f64 / 1000.0).unwrap_or(0.0);
             let loss_pct = rt.map(|r| r.loss_pct).unwrap_or(0.0);
-            let ago_s = rt.map(|r| now.duration_since(r.last_change).as_secs()).unwrap_or(0);
+            let ago_s = rt
+                .map(|r| now.duration_since(r.last_change).as_secs())
+                .unwrap_or(0);
 
             json.push('{');
             json.push_str(&format!("\"slot\":{},", wc.slot));
@@ -238,6 +245,8 @@ impl StatsExporter {
 
             if valid_dt {
                 if let Some(entry) = self.prev_by_name.get_mut(&wc.name) {
+                    entry.dev_rx_bytes = dev_rx_bytes;
+                    entry.dev_tx_bytes = dev_tx_bytes;
                     entry.wan_bytes = cnt.bytes;
                     entry.wan_pkts = cnt.pkts;
                 }
@@ -252,22 +261,35 @@ impl StatsExporter {
         }
 
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create stats directory {} failed: {e}", parent.display()))?;
         }
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let _ = fs::remove_file(&tmp);
+        remove_if_present(&tmp)
+            .map_err(|e| format!("remove stale stats {} failed: {e}", tmp.display()))?;
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("open stats tmp {} failed: {e}", tmp.display()))?;
-        f.write_all(json.as_bytes())
-            .map_err(|e| format!("write stats tmp {} failed: {e}", tmp.display()))?;
-        drop(f);
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("rename stats {} failed: {e}", path.display()))?;
+        let result = f
+            .write_all(json.as_bytes())
+            .and_then(|_| fs::rename(&tmp, path));
+        if let Err(err) = result {
+            if let Err(e) = remove_if_present(&tmp) {
+                eprintln!("campus-mwan: remove {} failed: {e}", tmp.display());
+            }
+            return Err(format!("publish stats {} failed: {err}", path.display()));
+        }
         Ok(())
+    }
+}
+
+pub fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -296,4 +318,25 @@ fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_publication_reports_an_unusable_parent() {
+        // A regular file cannot be used as a directory. This fails before any write.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/stats.json");
+        let mut exporter = StatsExporter::new();
+        let result = exporter.write_atomic(
+            &path,
+            "br-lan",
+            &LoadedConfig::default(),
+            &[],
+            &[],
+            (&GlobalCounters::default(), &[]),
+        );
+        assert!(result.unwrap_err().contains("create stats directory"));
+    }
 }
