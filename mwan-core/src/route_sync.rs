@@ -146,23 +146,24 @@ impl RouteManager {
             changed = true;
             run_ip(args)
         });
-        let final_result =
-            if !changed || !matches!(result, RouteSyncResult::Ready | RouteSyncResult::Unresolved) {
-                result
-            } else {
-                // A successful command is not proof the kernel now has our desired
-                // state. Require a read-only reconciliation after writes.
-                match Snapshot::read() {
-                    Ok(snapshot) => self.reconcile(cfg, Ok(snapshot), &mut |_| false),
-                    Err(e) => {
-                        eprintln!("campus-mwan: route readback failed: {e}");
-                        for slot in self.managed_slots.values_mut() {
-                            slot.ready = false;
-                        }
-                        RouteSyncResult::ApplyFailed
+        let final_result = if !changed
+            || !matches!(result, RouteSyncResult::Ready | RouteSyncResult::Unresolved)
+        {
+            result
+        } else {
+            // A successful command is not proof the kernel now has our desired
+            // state. Require a read-only reconciliation after writes.
+            match Snapshot::read() {
+                Ok(snapshot) => self.reconcile(cfg, Ok(snapshot), &mut |_| false),
+                Err(e) => {
+                    eprintln!("campus-mwan: route readback failed: {e}");
+                    for slot in self.managed_slots.values_mut() {
+                        slot.ready = false;
                     }
+                    RouteSyncResult::ApplyFailed
                 }
-            };
+            }
+        };
         if matches!(
             final_result,
             RouteSyncResult::Ready | RouteSyncResult::Unresolved
@@ -420,11 +421,8 @@ impl RouteManager {
 
     fn flush_conntrack_for_ip(&self, dev: &str, wan_ip: Ipv4Addr) {
         let ip_s = wan_ip.to_string();
-        match command::bounded_output(Command::new("conntrack").args([
-            "-D",
-            "--reply-dst",
-            &ip_s,
-        ])) {
+        match command::bounded_output(Command::new("conntrack").args(["-D", "--reply-dst", &ip_s]))
+        {
             Ok(out) if out.status.success() => {
                 eprintln!("campus-mwan: evicted conntrack/offloaded flows for {dev} ({ip_s})");
             }
