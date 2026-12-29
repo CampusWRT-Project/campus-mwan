@@ -38,7 +38,7 @@ define Package/campus-mwan
   CATEGORY:=Network
   SUBMENU:=Routing and Redirection
   TITLE:=Rust + Aya eBPF clsact Multi-WAN Policy Router
-  URL:=https://github.com/NeolnaX/campus-mwan
+  URL:=https://github.com/CampusWRT-Project/campus-mwan
   DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) +kmod-sched-core +kmod-sched-bpf +ip-full +conntrack
 endef
 
