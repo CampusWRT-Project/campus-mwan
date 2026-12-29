@@ -47,6 +47,8 @@ pub struct RouteManager {
     rule_snapshot: Option<Rules>,
     /// slot -> synced routing state
     managed_slots: BTreeMap<u32, ManagedSlot>,
+    /// dev -> last observed IPv4 address (survives link-down for targeted conntrack flush)
+    last_wan_ips: BTreeMap<String, Ipv4Addr>,
     /// Currently installed router-local output table (`pref 1150 iif lo lookup <tbl>`)
     local_out_table: Option<u32>,
 }
@@ -64,8 +66,27 @@ impl RouteManager {
             retiring: BTreeSet::new(),
             rule_snapshot: None,
             managed_slots: BTreeMap::new(),
+            last_wan_ips: BTreeMap::new(),
             local_out_table: None,
         }
+    }
+
+    pub fn cached_wan_ip(&self, dev: &str) -> Option<Ipv4Addr> {
+        self.managed_slots
+            .values()
+            .find(|s| s.dev == dev)
+            .and_then(|s| s.wan_ip)
+            .or_else(|| self.last_wan_ips.get(dev).copied())
+    }
+
+    pub fn snapshot_wan_ips(&self) -> BTreeMap<String, Ipv4Addr> {
+        let mut map = self.last_wan_ips.clone();
+        for s in self.managed_slots.values() {
+            if let Some(ip) = s.wan_ip {
+                map.insert(s.dev.clone(), ip);
+            }
+        }
+        map
     }
 
     pub fn resolved_gateway(&self, wan: &WanConfig) -> Option<Ipv4Addr> {
@@ -114,28 +135,49 @@ impl RouteManager {
                 }
             }
         }
+        let prev_slot_ips: Vec<(u32, String, Ipv4Addr)> = self
+            .managed_slots
+            .iter()
+            .filter_map(|(&slot, s)| s.wan_ip.map(|ip| (slot, s.dev.clone(), ip)))
+            .collect();
         let mut run_ip = command::ip_batch();
         let mut changed = false;
         let result = self.reconcile(cfg, snapshot, &mut |args| {
             changed = true;
             run_ip(args)
         });
-        if !changed || !matches!(result, RouteSyncResult::Ready | RouteSyncResult::Unresolved) {
-            return result;
-        }
-        // A successful command is not proof the kernel now has our desired
-        // state. Require a read-only reconciliation after writes.
-        let snapshot = match Snapshot::read() {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!("campus-mwan: route readback failed: {e}");
-                for slot in self.managed_slots.values_mut() {
-                    slot.ready = false;
+        let final_result =
+            if !changed || !matches!(result, RouteSyncResult::Ready | RouteSyncResult::Unresolved) {
+                result
+            } else {
+                // A successful command is not proof the kernel now has our desired
+                // state. Require a read-only reconciliation after writes.
+                match Snapshot::read() {
+                    Ok(snapshot) => self.reconcile(cfg, Ok(snapshot), &mut |_| false),
+                    Err(e) => {
+                        eprintln!("campus-mwan: route readback failed: {e}");
+                        for slot in self.managed_slots.values_mut() {
+                            slot.ready = false;
+                        }
+                        RouteSyncResult::ApplyFailed
+                    }
                 }
-                return RouteSyncResult::ApplyFailed;
+            };
+        if matches!(
+            final_result,
+            RouteSyncResult::Ready | RouteSyncResult::Unresolved
+        ) {
+            for (slot, dev, old_ip) in prev_slot_ips {
+                let changed_ip = self
+                    .managed_slots
+                    .get(&slot)
+                    .is_some_and(|s| s.dev == dev && s.wan_ip.is_some_and(|ip| ip != old_ip));
+                if changed_ip {
+                    self.evict_offloaded_flows_for_ip(&dev, old_ip, cfg.flush_ct_on_fail);
+                }
             }
-        };
-        self.reconcile(cfg, Ok(snapshot), &mut |_| false)
+        }
+        final_result
     }
 
     fn reconcile(
@@ -220,6 +262,9 @@ impl RouteManager {
             }
             ok &= applied;
             let ready = resolved && applied && suppress;
+            if let Some(addr) = ip {
+                self.last_wan_ips.insert(wan.dev.clone(), addr);
+            }
             desired.insert(
                 wan.slot,
                 ManagedSlot {
@@ -331,22 +376,77 @@ impl RouteManager {
         }
     }
 
+    /// Returns true when CampusGuard or nftables currently has a flowtable active
+    /// (software or hardware PPE offload), meaning stale conntrack entries must be
+    /// evicted on WAN failover/reload so offloaded flows do not black-hole.
+    pub fn flowtable_offload_active() -> bool {
+        if let Ok(raw) = fs::read_to_string("/tmp/campusguard/effective_offload") {
+            if parse_effective_offload(&raw) {
+                return true;
+            }
+        }
+        match command::bounded_output(Command::new("nft").args(["list", "flowtables"])) {
+            Ok(out) if out.status.success() => {
+                nft_output_has_flowtable(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => false,
+        }
+    }
+
+    /// Evicts both legacy NSS/ECM flows and (when `flush_ct_on_fail` is set or an
+    /// nftables flowtable is active) conntrack entries bound to the WAN IP so
+    /// kernel/PPE flowtables tear down stale offloaded flows immediately.
+    pub fn evict_offloaded_flows_for_wan(
+        &self,
+        dev: &str,
+        cached_ip: Option<Ipv4Addr>,
+        flush_ct_on_fail: bool,
+    ) {
+        self.defunct_ecm_for_wan(dev);
+        if should_flush_conntrack(flush_ct_on_fail, Self::flowtable_offload_active()) {
+            let live_ip = addresses().ok().and_then(|map| map.get(dev).copied());
+            for ip in candidate_flush_ips(live_ip, cached_ip) {
+                self.flush_conntrack_for_ip(dev, ip);
+            }
+        }
+    }
+
+    fn evict_offloaded_flows_for_ip(&self, dev: &str, old_ip: Ipv4Addr, flush_ct_on_fail: bool) {
+        self.defunct_ecm_for_wan(dev);
+        if should_flush_conntrack(flush_ct_on_fail, Self::flowtable_offload_active()) {
+            self.flush_conntrack_for_ip(dev, old_ip);
+        }
+    }
+
+    fn flush_conntrack_for_ip(&self, dev: &str, wan_ip: Ipv4Addr) {
+        let ip_s = wan_ip.to_string();
+        match command::bounded_output(Command::new("conntrack").args([
+            "-D",
+            "--reply-dst",
+            &ip_s,
+        ])) {
+            Ok(out) if out.status.success() => {
+                eprintln!("campus-mwan: evicted conntrack/offloaded flows for {dev} ({ip_s})");
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if !is_benign_conntrack_miss(&stderr) {
+                    eprintln!(
+                        "campus-mwan: conntrack for {dev} ({ip_s}) exited with {}: {}",
+                        out.status,
+                        stderr.trim()
+                    );
+                }
+            }
+            Err(e) => eprintln!("campus-mwan: conntrack for {dev} ({ip_s}) failed: {e}"),
+        }
+    }
+
     /// Optional targeted conntrack flush ONLY for the failed WAN's IP (never global flush).
     pub fn flush_conntrack_for_wan(&self, dev: &str) {
-        if let Some(wan_ip) = addresses().ok().and_then(|map| map.get(dev).copied()) {
-            let ip_s = wan_ip.to_string();
-            match command::bounded_output(Command::new("conntrack").args([
-                "-D",
-                "--reply-dst",
-                &ip_s,
-            ])) {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => eprintln!(
-                    "campus-mwan: conntrack for {dev} exited with {}",
-                    out.status
-                ),
-                Err(e) => eprintln!("campus-mwan: conntrack for {dev} failed: {e}"),
-            }
+        let live_ip = addresses().ok().and_then(|map| map.get(dev).copied());
+        for ip in candidate_flush_ips(live_ip, self.cached_wan_ip(dev)) {
+            self.flush_conntrack_for_ip(dev, ip);
         }
     }
 
@@ -361,8 +461,18 @@ impl RouteManager {
             manage_routes: false,
             ..Default::default()
         };
-        for slot in self.managed_slots.values() {
-            self.defunct_ecm_for_wan(&slot.dev);
+        let to_evict: Vec<(String, Option<Ipv4Addr>)> = self
+            .managed_slots
+            .values()
+            .map(|slot| {
+                let ip = slot
+                    .wan_ip
+                    .or_else(|| self.last_wan_ips.get(&slot.dev).copied());
+                (slot.dev.clone(), ip)
+            })
+            .collect();
+        for (dev, ip) in to_evict {
+            self.evict_offloaded_flows_for_wan(&dev, ip, false);
         }
         if !matches!(
             self.reconcile(&disabled, Snapshot::read(), &mut command::ip_batch()),
@@ -371,6 +481,39 @@ impl RouteManager {
             eprintln!("campus-mwan: route cleanup incomplete");
         }
     }
+}
+
+pub(crate) fn parse_effective_offload(raw: &str) -> bool {
+    matches!(raw.trim(), "selective_hw" | "selective_sw")
+}
+
+pub(crate) fn nft_output_has_flowtable(raw: &str) -> bool {
+    raw.lines()
+        .any(|line| line.trim_start().starts_with("flowtable "))
+}
+
+pub(crate) fn should_flush_conntrack(flush_ct_on_fail: bool, flowtable_active: bool) -> bool {
+    flush_ct_on_fail || flowtable_active
+}
+
+pub(crate) fn candidate_flush_ips(
+    live_ip: Option<Ipv4Addr>,
+    cached_ip: Option<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::with_capacity(2);
+    if let Some(ip) = live_ip {
+        ips.push(ip);
+    }
+    if let Some(ip) = cached_ip {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+pub(crate) fn is_benign_conntrack_miss(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("0 flow entries")
 }
 
 pub fn is_p2p_dev(dev: &str) -> bool {

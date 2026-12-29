@@ -128,3 +128,36 @@ fn foreign_table_and_protocol_collisions_are_read_only() {
         assert!(!manager.has_route(&cfg.wans[0]));
     }
 }
+
+#[test]
+fn offload_eviction_helpers_cover_flowtable_and_cached_ips() {
+    assert!(parse_effective_offload("selective_hw\n"));
+    assert!(parse_effective_offload("  selective_sw "));
+    assert!(!parse_effective_offload("none\n"));
+    assert!(!parse_effective_offload("passthrough"));
+    assert!(!parse_effective_offload(""));
+
+    assert!(nft_output_has_flowtable(
+        "table inet campusguard {\n\tflowtable cg_ft {\n\t}\n}\n"
+    ));
+    assert!(!nft_output_has_flowtable(
+        "table inet campusguard {\n\tchain forward {}\n}\n"
+    ));
+
+    assert!(!should_flush_conntrack(false, false));
+    assert!(should_flush_conntrack(true, false));
+    assert!(should_flush_conntrack(false, true));
+    assert!(should_flush_conntrack(true, true));
+
+    let ip1 = Ipv4Addr::new(10, 0, 0, 1);
+    let ip2 = Ipv4Addr::new(10, 0, 0, 2);
+    assert_eq!(candidate_flush_ips(None, Some(ip1)), vec![ip1]);
+    assert_eq!(candidate_flush_ips(Some(ip1), Some(ip1)), vec![ip1]);
+    assert_eq!(candidate_flush_ips(Some(ip2), Some(ip1)), vec![ip2, ip1]);
+    assert!(candidate_flush_ips(None, None).is_empty());
+
+    assert!(is_benign_conntrack_miss(
+        "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n"
+    ));
+    assert!(!is_benign_conntrack_miss("Operation not permitted"));
+}

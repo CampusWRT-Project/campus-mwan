@@ -372,6 +372,7 @@ fn main() {
                     }
                     Ok(mut next) => {
                         next.manage_routes &= !cli.no_route_sync;
+                        let prev_wan_ips = route_mgr.snapshot_wan_ips();
                         match stage_reload(
                             (&prober, &cfg, &runtime),
                             &next,
@@ -392,11 +393,20 @@ fn main() {
                                 }
                             }
                             Ok((workers, states)) => {
+                                let evicted =
+                                    collect_reload_evictions(&cfg, &runtime, &next, &states);
                                 prober = workers;
                                 runtime = states;
                                 cfg = next;
                                 reload = ReloadState::default();
                                 last_route_sync = Instant::now();
+                                for dev in evicted {
+                                    route_mgr.evict_offloaded_flows_for_wan(
+                                        &dev,
+                                        prev_wan_ips.get(&dev).copied(),
+                                        cfg.flush_ct_on_fail,
+                                    );
+                                }
                                 eprintln!(
                                     "campus-mwan: hot-reloaded policy ({} WANs, mode={}, lpm={}, clients={})",
                                     cfg.wans.len(),
@@ -579,16 +589,46 @@ fn apply_health_update(
                     upd.loss_pct
                 );
                 if was_up {
-                    // Always evict NSS/ECM hardware flows bound to the failed WAN so
-                    // traffic reroutes immediately instead of stalling inside NSS firmware.
-                    route_mgr.defunct_ecm_for_wan(&w.dev);
-                    if cfg.flush_ct_on_fail {
-                        route_mgr.flush_conntrack_for_wan(&w.dev);
-                    }
+                    // Always evict NSS/ECM hardware flows and (when flowtable offload is active
+                    // or flush_ct_on_fail is enabled) targeted conntrack entries bound to the
+                    // failed WAN so traffic reroutes immediately instead of black-holing.
+                    route_mgr.evict_offloaded_flows_for_wan(
+                        &w.dev,
+                        route_mgr.cached_wan_ip(&w.dev),
+                        cfg.flush_ct_on_fail,
+                    );
                 }
             }
         }
     }
+}
+
+fn collect_reload_evictions(
+    old_cfg: &config::LoadedConfig,
+    old_runtime: &[WanRuntimeState],
+    new_cfg: &config::LoadedConfig,
+    new_runtime: &[WanRuntimeState],
+) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let disable_routes = old_cfg.manage_routes && !new_cfg.manage_routes;
+    for (idx, old_wan) in old_cfg.wans.iter().enumerate() {
+        let was_up = old_runtime.get(idx).is_some_and(|r| r.state.is_up());
+        if !was_up {
+            continue;
+        }
+        let still_active = !disable_routes
+            && new_cfg.wans.iter().enumerate().any(|(new_idx, new_wan)| {
+                new_wan.enabled
+                    && new_wan.slot == old_wan.slot
+                    && new_wan.dev == old_wan.dev
+                    && new_wan.table_id == old_wan.table_id
+                    && new_runtime.get(new_idx).is_some_and(|r| r.state.is_up())
+            });
+        if !still_active && !evicted.contains(&old_wan.dev) {
+            evicted.push(old_wan.dev.clone());
+        }
+    }
+    evicted
 }
 
 #[inline]
@@ -644,5 +684,72 @@ mod tests {
             LinkState::Down
         ));
         assert!(!unprobed_wan_changed(None, LinkState::Up));
+    }
+
+    #[test]
+    fn reload_evictions_cover_removed_disabled_switched_down_and_route_disable() {
+        let two_wans = concat!(
+            "wan w1 eth1 1 10 1000 none - 2000 1000 3 2 192.0.2.1\n",
+            "wan w2 eth2 1 20 1001 none - 2000 1000 3 2 192.0.2.2\n"
+        );
+        let old_cfg = config::parse_config_str(two_wans).unwrap();
+        let old_up = vec![
+            WanRuntimeState::new(LinkState::Up),
+            WanRuntimeState::new(LinkState::Up),
+        ];
+
+        // Steady UP WANs are never evicted.
+        assert!(collect_reload_evictions(&old_cfg, &old_up, &old_cfg, &old_up).is_empty());
+
+        // Already-DOWN WANs are skipped.
+        let old_mixed = vec![
+            WanRuntimeState::new(LinkState::Up),
+            WanRuntimeState::new(LinkState::Down),
+        ];
+        let only_w1 =
+            config::parse_config_str("wan w1 eth1 1 10 1000 none - 2000 1000 3 2 192.0.2.1")
+                .unwrap();
+        let one_up = vec![WanRuntimeState::new(LinkState::Up)];
+        assert!(collect_reload_evictions(&old_cfg, &old_mixed, &only_w1, &one_up).is_empty());
+
+        // Removed WAN is evicted.
+        assert_eq!(
+            collect_reload_evictions(&old_cfg, &old_up, &only_w1, &one_up),
+            vec!["eth2".to_string()]
+        );
+
+        // Disabled WAN is evicted.
+        let mut disabled_w2 = old_cfg.clone();
+        disabled_w2.wans[1].enabled = false;
+        assert_eq!(
+            collect_reload_evictions(&old_cfg, &old_up, &disabled_w2, &old_up),
+            vec!["eth2".to_string()]
+        );
+
+        // Device switch evicts old dev.
+        let mut switched_w2 = old_cfg.clone();
+        switched_w2.wans[1].dev = "eth3".to_string();
+        assert_eq!(
+            collect_reload_evictions(&old_cfg, &old_up, &switched_w2, &old_up),
+            vec!["eth2".to_string()]
+        );
+
+        // UP -> DOWN transition on reload evicts that WAN.
+        let new_mixed = vec![
+            WanRuntimeState::new(LinkState::Up),
+            WanRuntimeState::new(LinkState::Down),
+        ];
+        assert_eq!(
+            collect_reload_evictions(&old_cfg, &old_up, &old_cfg, &new_mixed),
+            vec!["eth2".to_string()]
+        );
+
+        // manage_routes true -> false evicts all previously UP WANs.
+        let mut no_routes = old_cfg.clone();
+        no_routes.manage_routes = false;
+        assert_eq!(
+            collect_reload_evictions(&old_cfg, &old_up, &no_routes, &old_up),
+            vec!["eth1".to_string(), "eth2".to_string()]
+        );
     }
 }
