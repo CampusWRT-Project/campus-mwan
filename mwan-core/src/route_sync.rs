@@ -440,14 +440,6 @@ impl RouteManager {
         }
     }
 
-    /// Optional targeted conntrack flush ONLY for the failed WAN's IP (never global flush).
-    pub fn flush_conntrack_for_wan(&self, dev: &str) {
-        let live_ip = addresses().ok().and_then(|map| map.get(dev).copied());
-        for ip in candidate_flush_ips(live_ip, self.cached_wan_ip(dev)) {
-            self.flush_conntrack_for_ip(dev, ip);
-        }
-    }
-
     /// Cleanly removes all `campus-mwan`-managed `ip rule` and routing table entries.
     pub fn cleanup(&mut self) {
         if self.managed_slots.is_empty() && self.retiring.is_empty() && !self.installed_suppress {
