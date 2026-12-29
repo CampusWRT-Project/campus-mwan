@@ -210,10 +210,12 @@ return view.extend({
 	},
 
 	_schedulePoll: function(refreshFn, hostEl) {
+		if (hostEl) this._hostEl = hostEl;
+		var targetEl = hostEl || this._hostEl;
 		if (this._pollFn) poll.remove(this._pollFn);
 		var self = this;
 		this._pollFn = function() {
-			if (hostEl && !document.body.contains(hostEl)) {
+			if (targetEl && !document.body.contains(targetEl)) {
 				document.body.classList.remove('cm-md-active');
 				poll.remove(self._pollFn);
 				self._pollFn = null;
@@ -1040,7 +1042,7 @@ return view.extend({
 			renderMdTable();
 			syncProtoView();
 			mdDhcpStatusHost.innerHTML = '';
-			mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines));
+			mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines, hasMultiParents()));
 		}
 
 		var doRefresh = function() {

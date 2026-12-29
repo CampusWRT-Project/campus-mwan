@@ -294,7 +294,17 @@ start_service() {
 	procd_close_instance
 }
 
-stop_service() {
+service_stopped() {
+	local n=0
+	while pidof mwan-core >/dev/null 2>&1 && [ "$n" -lt 30 ]; do
+		if command -v usleep >/dev/null 2>&1; then
+			usleep 100000
+			n=$((n + 1))
+		else
+			sleep 1
+			n=$((n + 10))
+		fi
+	done
 	_mwan_cleanup_rules
 }
 

@@ -181,6 +181,8 @@ fn main() {
                         .filter_map(|(i, w)| runtime.get(i).cloned().map(|r| (w.name.clone(), r)))
                         .collect();
 
+                    // Refresh resolved gateways for the new config's slots before building new_runtime.
+                    route_mgr.sync_routes(&new_cfg.wans, new_cfg.manage_routes);
                     let new_runtime: Vec<WanRuntimeState> = new_cfg
                         .wans
                         .iter()
@@ -200,14 +202,14 @@ fn main() {
                     let snap: Vec<(bool, u32)> =
                         new_runtime.iter().map(|r| (r.up, r.rtt_us)).collect();
 
-                    // Validate and apply BPF state BEFORE stopping the old prober or mutating routes.
+                    // Validate and apply BPF state BEFORE stopping the old prober or replacing active config.
                     if let Err(e) = engine.apply_config(&new_cfg, &snap) {
                         eprintln!("campus-mwan: reload apply_config failed: {e}; keeping previous config");
+                        route_mgr.sync_routes(&cfg.wans, cfg.manage_routes);
                     } else {
                         if let Some(old_prober) = prober.take() {
                             old_prober.stop();
                         }
-                        route_mgr.sync_routes(&new_cfg.wans, new_cfg.manage_routes);
                         cfg = new_cfg;
                         runtime = new_runtime;
                         let (ntx, nrx) = mpsc::channel::<HealthUpdate>();
@@ -267,6 +269,28 @@ fn main() {
         };
         if cfg.manage_routes && last_route_sync.elapsed() >= cur_route_interval {
             route_mgr.sync_routes(&cfg.wans, cfg.manage_routes);
+            for w in &cfg.wans {
+                if w.probe_mode == config::ProbeMode::None || w.targets.is_empty() {
+                    let link_up = route_mgr.resolved_gateway(w.slot).is_some()
+                        || route_sync::is_p2p_dev(&w.dev);
+                    if unprobed_wan_changed(runtime.get(w.slot as usize).map(|r| r.up), link_up) {
+                        apply_health_update(
+                            &mut engine,
+                            &mut route_mgr,
+                            &cfg,
+                            &mut runtime,
+                            HealthUpdate {
+                                slot: w.slot,
+                                up: link_up,
+                                state_changed: true,
+                                rtt_us: 0,
+                                loss_pct: if link_up { 0.0 } else { 100.0 },
+                            },
+                            &mut force_stats,
+                        );
+                    }
+                }
+            }
             let up_vec: Vec<bool> = runtime.iter().map(|r| r.up).collect();
             route_mgr.sync_local_out_rule(&cfg.wans, &up_vec, cfg.manage_routes);
             last_route_sync = Instant::now();
@@ -350,5 +374,24 @@ fn apply_health_update(
     }
     if let Err(e) = engine.update_wan_health(upd.slot, upd.up, upd.rtt_us) {
         eprintln!("campus-mwan: update_wan_health slot {} failed: {e}", upd.slot);
+    }
+}
+
+#[inline]
+fn unprobed_wan_changed(cur_up: Option<bool>, link_up: bool) -> bool {
+    cur_up.is_some() && cur_up != Some(link_up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unprobed_wan_transitions_when_dhcp_gateway_resolves() {
+        assert!(unprobed_wan_changed(Some(false), true));
+        assert!(unprobed_wan_changed(Some(true), false));
+        assert!(!unprobed_wan_changed(Some(true), true));
+        assert!(!unprobed_wan_changed(Some(false), false));
+        assert!(!unprobed_wan_changed(None, true));
     }
 }
