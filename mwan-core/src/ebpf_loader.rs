@@ -7,7 +7,7 @@ use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
 use mwan_common::{
-    compute_wan_schedule, ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry,
+    ipv4_to_lpm_key, update_wan_schedule, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry,
     WanCounters, WanSchedule, WanState, CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES,
     MAX_WANS,
 };
@@ -23,6 +23,8 @@ pub struct MwanEbpfEngine {
     last_sticky_mode: Option<u32>,
     wan_cache: [WanState; MAX_WANS],
     wan_count: u32,
+    schedule: WanSchedule,
+    offsets: [Option<WanCounters>; MAX_WANS],
 }
 
 impl MwanEbpfEngine {
@@ -72,6 +74,8 @@ impl MwanEbpfEngine {
             last_sticky_mode: None,
             wan_cache: [WanState::default(); MAX_WANS],
             wan_count: 0,
+            schedule: WanSchedule::default(),
+            offsets: [Some(WanCounters::default()); MAX_WANS],
         };
         engine.apply_config(cfg, health_snapshot)?;
         Ok(engine)
@@ -94,6 +98,26 @@ impl MwanEbpfEngine {
             .map(|w| (w.name.clone(), w.dev.clone()))
             .collect();
         let slots_changed = self.last_mode.is_some() && self.slot_devices != devices;
+
+        let mut previous = self.schedule;
+        let mut offsets = self.offsets;
+        if slots_changed {
+            // A numeric slot can now mean a different device. Capture the old
+            // total before publishing the replacement, or warm up on its first read.
+            let totals = self.wan_totals(devices.len());
+            for (i, device) in devices.iter().enumerate() {
+                if self.slot_devices.get(i) != Some(device) {
+                    offsets[i] = totals[i];
+                }
+            }
+            for entry in &mut previous.weighted_ring {
+                *entry = self
+                    .slot_devices
+                    .get(usize::from(*entry))
+                    .and_then(|old| devices.iter().position(|new| new == old))
+                    .map_or(u8::MAX, |i| i as u8);
+            }
+        }
 
         // 1. Update WAN_TABLE first so GLOBAL_CFG.wan_count always points to initialized slots
         {
@@ -126,7 +150,8 @@ impl MwanEbpfEngine {
             }
             self.wan_count = cfg.global.wan_count;
         }
-        self.push_schedule()?;
+        let schedule = update_wan_schedule(&self.wan_cache, self.wan_count, &previous);
+        self.push_schedule(schedule)?;
 
         // 2. Sync CLIENT_POLICY
         {
@@ -208,6 +233,8 @@ impl MwanEbpfEngine {
         if mode_changed || slots_changed {
             self.flush_sticky();
         }
+        self.schedule = schedule;
+        self.offsets = offsets;
         self.slot_devices = devices;
         self.last_mode = Some(cfg.global.default_mode);
         self.last_sticky_mode = Some(cfg.global.sticky_mode);
@@ -215,8 +242,7 @@ impl MwanEbpfEngine {
     }
 
     /// Recomputes and writes O(1) `WAN_SCHED` lookup table into kernel BPF map.
-    fn push_schedule(&mut self) -> Result<(), String> {
-        let sched = compute_wan_schedule(&self.wan_cache, self.wan_count);
+    fn push_schedule(&mut self, sched: WanSchedule) -> Result<(), String> {
         let mut smap: Array<_, WanSchedule> = self
             .bpf
             .map_mut("WAN_SCHED")
@@ -252,7 +278,12 @@ impl MwanEbpfEngine {
                 .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
             self.wan_cache[slot as usize] = cur;
         }
-        self.push_schedule()
+        let schedule = update_wan_schedule(&self.wan_cache, self.wan_count, &self.schedule);
+        if schedule != self.schedule {
+            self.push_schedule(schedule)?;
+            self.schedule = schedule;
+        }
+        Ok(())
     }
 
     /// Clears `STICKY_FLOW` entries when routing mode changes so new selection takes effect immediately.
@@ -275,50 +306,96 @@ impl MwanEbpfEngine {
         }
     }
 
-    pub fn read_stats(&self, wan_count: usize) -> (GlobalCounters, Vec<WanCounters>) {
+    fn global_totals(&self) -> Option<GlobalCounters> {
+        let arr = PerCpuArray::<_, GlobalCounters>::try_from(self.bpf.map("GLOBAL_STATS")?).ok()?;
+        let per_cpu = arr.get(&0, 0).ok()?;
         let mut g_agg = GlobalCounters::default();
-        if let Some(map) = self.bpf.map("GLOBAL_STATS") {
-            if let Ok(arr) = PerCpuArray::<_, GlobalCounters>::try_from(map) {
-                if let Ok(per_cpu) = arr.get(&0, 0) {
-                    for s in per_cpu.iter() {
-                        g_agg.total_pkts = g_agg.total_pkts.saturating_add(s.total_pkts);
-                        g_agg.total_bytes = g_agg.total_bytes.saturating_add(s.total_bytes);
-                        g_agg.bypassed_local =
-                            g_agg.bypassed_local.saturating_add(s.bypassed_local);
-                        g_agg.client_hits = g_agg.client_hits.saturating_add(s.client_hits);
-                        g_agg.lpm_hits = g_agg.lpm_hits.saturating_add(s.lpm_hits);
-                        g_agg.sticky_hits = g_agg.sticky_hits.saturating_add(s.sticky_hits);
-                        g_agg.sticky_misses = g_agg.sticky_misses.saturating_add(s.sticky_misses);
-                        g_agg.failover_reroutes =
-                            g_agg.failover_reroutes.saturating_add(s.failover_reroutes);
-                        g_agg.no_wan_up = g_agg.no_wan_up.saturating_add(s.no_wan_up);
-                    }
-                }
-            }
+        for s in per_cpu.iter() {
+            g_agg.total_pkts = g_agg.total_pkts.saturating_add(s.total_pkts);
+            g_agg.total_bytes = g_agg.total_bytes.saturating_add(s.total_bytes);
+            g_agg.bypassed_local = g_agg.bypassed_local.saturating_add(s.bypassed_local);
+            g_agg.client_hits = g_agg.client_hits.saturating_add(s.client_hits);
+            g_agg.lpm_hits = g_agg.lpm_hits.saturating_add(s.lpm_hits);
+            g_agg.sticky_hits = g_agg.sticky_hits.saturating_add(s.sticky_hits);
+            g_agg.sticky_misses = g_agg.sticky_misses.saturating_add(s.sticky_misses);
+            g_agg.failover_reroutes = g_agg.failover_reroutes.saturating_add(s.failover_reroutes);
+            g_agg.no_wan_up = g_agg.no_wan_up.saturating_add(s.no_wan_up);
         }
+        Some(g_agg)
+    }
 
-        let count = wan_count.min(MAX_WANS);
-        let mut w_agg = vec![WanCounters::default(); count];
-        if let Some(map) = self.bpf.map("WAN_STATS") {
-            if let Ok(arr) = PerCpuArray::<_, WanCounters>::try_from(map) {
-                for (idx, dst) in w_agg.iter_mut().enumerate() {
-                    if let Ok(per_cpu) = arr.get(&(idx as u32), 0) {
-                        for s in per_cpu.iter() {
-                            dst.pkts = dst.pkts.saturating_add(s.pkts);
-                            dst.bytes = dst.bytes.saturating_add(s.bytes);
-                            dst.sticky_hits = dst.sticky_hits.saturating_add(s.sticky_hits);
-                            dst.failover_reroutes =
-                                dst.failover_reroutes.saturating_add(s.failover_reroutes);
-                        }
-                    }
+    fn wan_totals(&self, count: usize) -> Vec<Option<WanCounters>> {
+        let arr = self
+            .bpf
+            .map("WAN_STATS")
+            .and_then(|map| PerCpuArray::<_, WanCounters>::try_from(map).ok());
+        (0..count.min(MAX_WANS))
+            .map(|idx| {
+                let per_cpu = arr.as_ref()?.get(&(idx as u32), 0).ok()?;
+                let mut dst = WanCounters::default();
+                for s in per_cpu.iter() {
+                    dst.pkts = dst.pkts.saturating_add(s.pkts);
+                    dst.bytes = dst.bytes.saturating_add(s.bytes);
+                    dst.sticky_hits = dst.sticky_hits.saturating_add(s.sticky_hits);
+                    dst.failover_reroutes =
+                        dst.failover_reroutes.saturating_add(s.failover_reroutes);
                 }
-            }
-        }
+                Some(dst)
+            })
+            .collect()
+    }
 
-        (g_agg, w_agg)
+    pub fn read_stats(
+        &mut self,
+        count: usize,
+    ) -> (Option<GlobalCounters>, Vec<Option<WanCounters>>) {
+        let mut totals = self.wan_totals(count);
+        for (total, offset) in totals.iter_mut().zip(&mut self.offsets) {
+            *total = total.map(|value| relative_totals(value, offset));
+        }
+        (self.global_totals(), totals)
     }
 
     pub fn iface(&self) -> &str {
         &self.iface
+    }
+}
+
+fn relative_totals(raw: WanCounters, offset: &mut Option<WanCounters>) -> WanCounters {
+    let base = offset.get_or_insert(raw);
+    if raw.bytes < base.bytes || raw.pkts < base.pkts {
+        *base = WanCounters::default();
+    }
+    WanCounters {
+        bytes: raw.bytes.saturating_sub(base.bytes),
+        pkts: raw.pkts.saturating_sub(base.pkts),
+        sticky_hits: raw.sticky_hits.saturating_sub(base.sticky_hits),
+        failover_reroutes: raw.failover_reroutes.saturating_sub(base.failover_reroutes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_slot_excludes_old_bytes_even_after_missing_boundary_read() {
+        let old = WanCounters {
+            bytes: 1_000_000,
+            pkts: 500,
+            ..Default::default()
+        };
+        let new = WanCounters {
+            bytes: 1_002_000,
+            pkts: 501,
+            ..Default::default()
+        };
+        let mut base = Some(old);
+        let counters = relative_totals(new, &mut base);
+        assert_eq!((counters.bytes, counters.pkts), (2000, 1));
+        let mut missing = None;
+        assert_eq!(relative_totals(old, &mut missing).bytes, 0);
+        assert_eq!(relative_totals(new, &mut missing).bytes, 2000);
+        println!("W3 replacement bytes: {} -> {}", new.bytes, counters.bytes);
     }
 }

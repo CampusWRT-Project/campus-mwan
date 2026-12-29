@@ -13,10 +13,8 @@ use std::time::{Duration, Instant};
 use config::{load_config_file, mode_name};
 use ebpf_loader::MwanEbpfEngine;
 use prober::{HealthUpdate, LinkState, ProberManager};
-use route_sync::RouteManager;
+use route_sync::{RouteManager, RouteSyncResult};
 use stats_export::{StatsExporter, WanRuntimeState};
-
-const HEALTH_QUEUE_CAPACITY: usize = mwan_common::MAX_WANS * 2;
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static RELOAD_FLAG: AtomicBool = AtomicBool::new(false);
@@ -113,11 +111,47 @@ fn initial_state(
     cfg: &config::LoadedConfig,
     wan: &config::WanConfig,
 ) -> LinkState {
-    if !cfg.manage_routes || routes.has_route(wan.slot) {
+    if !cfg.manage_routes || routes.has_route(wan) {
         LinkState::Up
     } else {
         LinkState::Down
     }
+}
+
+fn prepare_probes(
+    previous: (&ProberManager, &[config::WanConfig], &[WanRuntimeState]),
+    routes: &RouteManager,
+    cfg: &config::LoadedConfig,
+    tx: &mpsc::SyncSender<()>,
+    now: Duration,
+) -> (ProberManager, Vec<WanRuntimeState>) {
+    let (old, wans, states) = previous;
+    let mut runtime: Vec<_> = cfg
+        .wans
+        .iter()
+        .enumerate()
+        .map(|(i, wan)| {
+            let state = initial_state(routes, cfg, wan);
+            if wans
+                .get(i)
+                .is_some_and(|prev| prober::same_probe(prev, wan))
+                && (states[i].state == state || (state.is_up() && prober::needs_probe(wan)))
+            {
+                return states[i].clone();
+            }
+            WanRuntimeState::new(state)
+        })
+        .collect();
+    let initial: Vec<_> = runtime.iter().map(|rt| rt.state).collect();
+    let next = old.prepare(wans, &cfg.wans, &initial, tx, now);
+    for (i, rt) in runtime.iter_mut().enumerate() {
+        rt.probe_failed = next.failed(i);
+        if rt.probe_failed {
+            rt.state = LinkState::Down;
+            rt.loss_pct = 100.0;
+        }
+    }
+    (next, runtime)
 }
 
 fn main() {
@@ -139,13 +173,19 @@ fn main() {
     }
 
     let mut route_mgr = RouteManager::new();
-    route_mgr.sync_routes(&cfg);
-
-    let mut runtime: Vec<WanRuntimeState> = cfg
-        .wans
-        .iter()
-        .map(|w| WanRuntimeState::new(initial_state(&route_mgr, &cfg, w)))
-        .collect();
+    if let RouteSyncResult::SnapshotFailed(reason) = route_mgr.sync_routes(&cfg) {
+        eprintln!("campus-mwan: route preflight failed: {reason}");
+        process::exit(1);
+    }
+    let epoch = Instant::now();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (mut prober, mut runtime) = prepare_probes(
+        (&ProberManager::default(), &[], &[]),
+        &route_mgr,
+        &cfg,
+        &tx,
+        epoch.elapsed(),
+    );
     let initial_snap: Vec<(bool, u32)> = runtime
         .iter()
         .map(|r| (r.state.is_up(), r.rtt_us))
@@ -168,10 +208,8 @@ fn main() {
         mode_name(cfg.global.default_mode)
     );
 
-    let (mut tx, mut rx) = mpsc::sync_channel::<HealthUpdate>(HEALTH_QUEUE_CAPACITY);
     let initial_up: Vec<LinkState> = runtime.iter().map(|r| r.state).collect();
     route_mgr.sync_local_out_rule(&cfg, &initial_up);
-    let mut prober = ProberManager::start(&cfg.wans, &initial_up, &tx);
     let mut exporter = StatsExporter::new();
 
     let stats_interval = Duration::from_millis(cli.stats_interval_ms);
@@ -188,39 +226,46 @@ fn main() {
                     if cli.no_route_sync {
                         new_cfg.manage_routes = false;
                     }
-                    route_mgr.sync_routes(&new_cfg);
-                    let new_runtime: Vec<_> = new_cfg
-                        .wans
-                        .iter()
-                        .map(|wan| {
-                            // Never transfer health to a replacement device or an unprobed link.
-                            if initial_state(&route_mgr, &new_cfg, wan).is_up()
-                                && wan.probe_mode != config::ProbeMode::None
-                                && !wan.targets.is_empty()
-                            {
-                                if let Some(idx) = cfg.wans.iter().position(|old| {
-                                    old.name == wan.name
-                                        && old.dev == wan.dev
-                                        && old.probe_mode == wan.probe_mode
-                                        && old.targets == wan.targets
-                                }) {
-                                    return runtime[idx].clone();
-                                }
-                            }
-                            WanRuntimeState::new(initial_state(&route_mgr, &new_cfg, wan))
-                        })
-                        .collect();
+                    match route_mgr.sync_routes(&new_cfg) {
+                        RouteSyncResult::SnapshotFailed(reason) => {
+                            eprintln!("campus-mwan: reload preflight failed: {reason}, keeping previous generation");
+                            continue;
+                        }
+                        RouteSyncResult::ApplyFailed => {
+                            eprintln!(
+                                "campus-mwan: route installation failed, restoring previous policy"
+                            );
+                            restore_routes(&mut route_mgr, &cfg, &runtime);
+                            continue;
+                        }
+                        RouteSyncResult::Ready | RouteSyncResult::Unresolved => {}
+                    }
+                    let (new_prober, new_runtime) = prepare_probes(
+                        (&prober, &cfg.wans, &runtime),
+                        &route_mgr,
+                        &new_cfg,
+                        &tx,
+                        epoch.elapsed(),
+                    );
                     let snap: Vec<(bool, u32)> = new_runtime
                         .iter()
                         .map(|r| (r.state.is_up(), r.rtt_us))
                         .collect();
 
                     // Validate and apply BPF state BEFORE stopping the old prober or replacing active config.
-                    if let Err(e) = engine.apply_config(&new_cfg, &snap) {
+                    let unchanged = cfg == new_cfg
+                        && runtime
+                            .iter()
+                            .map(|r| (r.state.is_up(), r.rtt_us))
+                            .eq(snap.iter().copied());
+                    let publication = if unchanged {
+                        Ok(())
+                    } else {
+                        engine.apply_config(&new_cfg, &snap)
+                    };
+                    if let Err(e) = publication {
                         eprintln!("campus-mwan: reload failed: {e}, restoring previous config");
-                        route_mgr.sync_routes(&cfg);
-                        let states: Vec<_> = runtime.iter().map(|r| r.state).collect();
-                        route_mgr.sync_local_out_rule(&cfg, &states);
+                        restore_routes(&mut route_mgr, &cfg, &runtime);
                         let previous: Vec<_> = runtime
                             .iter()
                             .map(|r| (r.state.is_up(), r.rtt_us))
@@ -231,13 +276,12 @@ fn main() {
                             break;
                         }
                     } else {
-                        drop(prober);
+                        last_route_sync = Instant::now();
+                        prober = new_prober;
                         cfg = new_cfg;
                         runtime = new_runtime;
-                        (tx, rx) = mpsc::sync_channel(HEALTH_QUEUE_CAPACITY);
                         let up_vec: Vec<LinkState> = runtime.iter().map(|r| r.state).collect();
                         route_mgr.sync_local_out_rule(&cfg, &up_vec);
-                        prober = ProberManager::start(&cfg.wans, &up_vec, &tx);
                         eprintln!(
                             "campus-mwan: hot-reloaded policy ({} WANs, mode={}, lpm={}, clients={})",
                             cfg.wans.len(),
@@ -257,8 +301,9 @@ fn main() {
             .min(Duration::from_millis(100));
 
         let mut force_stats = false;
-        match rx.recv_timeout(wait_ms) {
-            Ok(upd) => {
+        prober.retry(&cfg.wans, &tx, epoch.elapsed());
+        if rx.recv_timeout(wait_ms).is_ok() {
+            for upd in prober.drain() {
                 apply_health_update(
                     &mut engine,
                     &mut route_mgr,
@@ -267,19 +312,7 @@ fn main() {
                     upd,
                     &mut force_stats,
                 );
-                for more in rx.try_iter().take(HEALTH_QUEUE_CAPACITY) {
-                    apply_health_update(
-                        &mut engine,
-                        &mut route_mgr,
-                        &cfg,
-                        &mut runtime,
-                        more,
-                        &mut force_stats,
-                    );
-                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
 
         let cur_route_interval = if route_mgr.has_unresolved_gateway(&cfg.wans) {
@@ -287,35 +320,41 @@ fn main() {
         } else {
             route_refresh_interval
         };
+        let mut sync_local = false;
         if cfg.manage_routes && last_route_sync.elapsed() >= cur_route_interval {
-            route_mgr.sync_routes(&cfg);
-            for w in &cfg.wans {
-                if w.probe_mode == config::ProbeMode::None
-                    || w.targets.is_empty()
-                    || !route_mgr.has_route(w.slot)
-                {
-                    let link_up = initial_state(&route_mgr, &cfg, w);
-                    if unprobed_wan_changed(runtime.get(w.slot as usize).map(|r| r.state), link_up)
-                    {
-                        apply_health_update(
-                            &mut engine,
-                            &mut route_mgr,
-                            &cfg,
-                            &mut runtime,
-                            HealthUpdate {
-                                slot: w.slot,
-                                state: link_up,
-                                rtt_us: 0,
-                                loss_pct: if link_up.is_up() { 0.0 } else { 100.0 },
-                            },
-                            &mut force_stats,
-                        );
+            if let RouteSyncResult::SnapshotFailed(reason) = route_mgr.sync_routes(&cfg) {
+                eprintln!("campus-mwan: route refresh skipped: {reason}");
+            } else {
+                sync_local = true;
+                for w in &cfg.wans {
+                    if !prober::needs_probe(w) || !route_mgr.has_route(w) {
+                        let link_up = initial_state(&route_mgr, &cfg, w);
+                        if unprobed_wan_changed(
+                            runtime.get(w.slot as usize).map(|r| r.state),
+                            link_up,
+                        ) {
+                            apply_health_update(
+                                &mut engine,
+                                &mut route_mgr,
+                                &cfg,
+                                &mut runtime,
+                                HealthUpdate {
+                                    slot: w.slot,
+                                    state: link_up,
+                                    rtt_us: 0,
+                                    loss_pct: if link_up.is_up() { 0.0 } else { 100.0 },
+                                },
+                                &mut force_stats,
+                            );
+                        }
                     }
                 }
             }
-            let up_vec: Vec<LinkState> = runtime.iter().map(|r| r.state).collect();
-            route_mgr.sync_local_out_rule(&cfg, &up_vec);
             last_route_sync = Instant::now();
+        }
+        if force_stats || sync_local {
+            let states: Vec<_> = runtime.iter().map(|r| r.state).collect();
+            route_mgr.sync_local_out_rule(&cfg, &states);
         }
 
         if force_stats || last_stats_write.elapsed() >= stats_interval {
@@ -323,7 +362,7 @@ fn main() {
             let gateways: Vec<_> = cfg
                 .wans
                 .iter()
-                .map(|w| route_mgr.resolved_gateway(w.slot).or(w.gateway))
+                .map(|w| route_mgr.resolved_gateway(w).or(w.gateway))
                 .collect();
             if let Err(e) = exporter.write_atomic(
                 &cli.stats_file,
@@ -331,7 +370,7 @@ fn main() {
                 &cfg,
                 &runtime,
                 &gateways,
-                (&g_stats, &w_stats),
+                (g_stats, &w_stats),
             ) {
                 eprintln!("campus-mwan: {e}");
             }
@@ -356,6 +395,24 @@ fn main() {
     }
 }
 
+fn restore_routes(
+    routes: &mut RouteManager,
+    cfg: &config::LoadedConfig,
+    runtime: &[WanRuntimeState],
+) {
+    match routes.sync_routes(cfg) {
+        RouteSyncResult::SnapshotFailed(e) => {
+            eprintln!("campus-mwan: route rollback preflight failed: {e}")
+        }
+        RouteSyncResult::ApplyFailed => {
+            eprintln!("campus-mwan: route rollback incomplete, retrying on refresh")
+        }
+        _ => {}
+    }
+    let states: Vec<_> = runtime.iter().map(|r| r.state).collect();
+    routes.sync_local_out_rule(cfg, &states);
+}
+
 fn apply_health_update(
     engine: &mut MwanEbpfEngine,
     route_mgr: &mut RouteManager,
@@ -365,7 +422,7 @@ fn apply_health_update(
     force_stats: &mut bool,
 ) {
     let idx = upd.slot as usize;
-    let state = if cfg.manage_routes && !route_mgr.has_route(upd.slot) {
+    let state = if cfg.manage_routes && !cfg.wans.get(idx).is_some_and(|w| route_mgr.has_route(w)) {
         LinkState::Down
     } else {
         upd.state
@@ -379,16 +436,18 @@ fn apply_health_update(
         );
         return;
     }
-    let mut need_local_sync = false;
     if let Some(rt) = runtime.get_mut(idx) {
         let was_up = rt.state.is_up();
+        if rt.probe_failed && cfg.wans.get(idx).is_some_and(prober::needs_probe) {
+            rt.probe_failed = false;
+            *force_stats = true;
+        }
         rt.state = state;
         rt.rtt_us = upd.rtt_us;
         rt.loss_pct = upd.loss_pct;
         if was_up != state.is_up() {
             rt.last_change = Instant::now();
             *force_stats = true;
-            need_local_sync = true;
             if let Some(w) = cfg.wans.get(idx) {
                 eprintln!(
                     "campus-mwan: WAN {} ({}) -> {} (rtt={:.1}ms, loss={:.0}%)",
@@ -408,10 +467,6 @@ fn apply_health_update(
                 }
             }
         }
-    }
-    if need_local_sync {
-        let up_vec: Vec<LinkState> = runtime.iter().map(|r| r.state).collect();
-        route_mgr.sync_local_out_rule(cfg, &up_vec);
     }
 }
 

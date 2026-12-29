@@ -1,15 +1,27 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::process::Command;
-
-use mwan_common::MWAN_MARK_MASK;
 
 use crate::config::{is_safe_iface_name, LoadedConfig, WanConfig};
 use crate::prober::LinkState;
 
 mod rules;
-use rules::*;
+mod snapshot;
+use rules::{
+    parse_rules,
+    Presence::{Absent, Present},
+    Rule, Rules,
+};
+use snapshot::{addresses, read_ip, Route, Snapshot, PROTOCOL};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteSyncResult {
+    Ready,
+    Unresolved,
+    SnapshotFailed(String),
+    ApplyFailed,
+}
 
 const SUPPRESS_RULE_PREF: u32 = 900;
 const WAN_RULE_PREF_BASE: u32 = 1000;
@@ -27,7 +39,7 @@ struct ManagedSlot {
 
 pub struct RouteManager {
     installed_suppress: bool,
-    global_arp_configured: bool,
+    rule_snapshot: Option<Rules>,
     /// slot -> synced routing state
     managed_slots: BTreeMap<u32, ManagedSlot>,
     /// Currently installed router-local output table (`pref 1150 iif lo lookup <tbl>`)
@@ -44,263 +56,232 @@ impl RouteManager {
     pub fn new() -> Self {
         Self {
             installed_suppress: false,
-            global_arp_configured: false,
+            rule_snapshot: None,
             managed_slots: BTreeMap::new(),
             local_out_table: None,
         }
     }
 
-    pub fn resolved_gateway(&self, slot: u32) -> Option<Ipv4Addr> {
-        self.managed_slots.get(&slot).and_then(|s| s.gateway)
+    pub fn resolved_gateway(&self, wan: &WanConfig) -> Option<Ipv4Addr> {
+        self.managed_slots
+            .get(&wan.slot)
+            .filter(|s| s.dev == wan.dev && s.table_id == wan.table_id)
+            .and_then(|s| s.gateway)
     }
 
     /// Retry DHCP discovery and failed route installation at the faster interval.
     pub fn has_unresolved_gateway(&self, wans: &[WanConfig]) -> bool {
-        wans.iter()
-            .any(|wan| wan.enabled && !self.has_route(wan.slot))
+        wans.iter().any(|wan| wan.enabled && !self.has_route(wan))
     }
 
-    pub fn has_route(&self, slot: u32) -> bool {
-        self.managed_slots.get(&slot).is_some_and(|s| s.ready)
+    pub fn has_route(&self, wan: &WanConfig) -> bool {
+        self.managed_slots
+            .get(&wan.slot)
+            .is_some_and(|s| s.ready && s.dev == wan.dev && s.table_id == wan.table_id)
     }
 
-    /// Synchronizes Linux per-WAN routing tables, `ip rule fwmark`
-    /// and `from <wan_ip>` source rules, connected subnet routes, loose `rp_filter=2`, and
-    /// same-subnet `macvlan` ARP isolation (`arp_ignore=1`, `arp_announce=2`, `arp_filter=1`).
-    pub fn sync_routes(&mut self, cfg: &LoadedConfig) {
-        let wans = &cfg.wans;
-        if !cfg.manage_routes {
-            if !self.managed_slots.is_empty()
-                || self.installed_suppress
-                || self.local_out_table.is_some()
-            {
-                self.cleanup();
+    pub fn sync_routes(&mut self, cfg: &LoadedConfig) -> RouteSyncResult {
+        if !cfg.manage_routes
+            && self.managed_slots.is_empty()
+            && !self.installed_suppress
+            && self.local_out_table.is_none()
+        {
+            return RouteSyncResult::Ready;
+        }
+        let snapshot = Snapshot::read();
+        if snapshot.is_ok() {
+            if cfg.manage_routes {
+                set_global_multiwan_arp_sysctls();
+                sync_ecm_mwan3_compat();
+                for wan in cfg.wans.iter().filter(|w| w.enabled) {
+                    set_wan_iface_sysctls(&wan.dev);
+                }
             }
-            return;
+            for (&slot, old) in &self.managed_slots {
+                if !cfg.manage_routes
+                    || !cfg.wans.get(slot as usize).is_some_and(|s| {
+                        s.enabled && s.dev == old.dev && s.table_id == old.table_id
+                    })
+                {
+                    self.defunct_ecm_for_wan(&old.dev);
+                }
+            }
         }
+        self.reconcile(cfg, snapshot, &mut run_ip)
+    }
 
-        if !self.global_arp_configured {
-            set_global_multiwan_arp_sysctls();
-            self.global_arp_configured = true;
-        }
-        // Keep Qualcomm NSS/ECM policy-routing offload synchronized even if ecm.ko
-        // loads asynchronously 20-60s after boot (e.g. IPQ50xx nss-dwmac-up).
-        sync_ecm_mwan3_compat();
-
-        let Some(existing_rules) = read_ip_rules() else {
-            return;
+    fn reconcile(
+        &mut self,
+        cfg: &LoadedConfig,
+        snapshot: Result<Snapshot, String>,
+        run: &mut impl FnMut(&[&str]) -> bool,
+    ) -> RouteSyncResult {
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(e) => return RouteSyncResult::SnapshotFailed(e),
         };
-        // Retire only tables identified by our slot, mark and mask, or tracked
-        // in memory. Remove them before a reload can reuse the same table.
-        let mut previous = managed_rules(&existing_rules);
-        if !previous.is_empty() && has_suppress_rule(&existing_rules, SUPPRESS_RULE_PREF) {
-            self.installed_suppress = true;
-        }
-        previous.extend(
-            self.managed_slots
-                .iter()
-                .map(|(&slot, w)| (slot, w.table_id)),
+        let mut rules = parse_rules(&snapshot.rules);
+        let mut previous: BTreeSet<_> = self
+            .managed_slots
+            .iter()
+            .map(|(&slot, s)| (slot, s.table_id))
+            .collect();
+        previous.extend(rules.iter().filter_map(|rule| {
+            if let Rule::Mark(slot, id) = *rule {
+                Some((slot, id))
+            } else {
+                None
+            }
+        }));
+        let mut ok = true;
+        let mut desired = BTreeMap::new();
+        let suppress = Rule::Suppress.set(
+            &mut rules,
+            if cfg.manage_routes { Present } else { Absent },
+            run,
         );
-        for (slot, table) in previous {
-            let next = wans.iter().find(|w| w.enabled && w.slot == slot);
-            if next.is_some_and(|w| w.table_id == table) {
-                if let Some(old) = self.managed_slots.get(&slot) {
-                    if next.is_some_and(|w| old.dev != w.dev) {
-                        self.defunct_ecm_for_wan(&old.dev);
-                        run_ip(&["route", "flush", "table", &table.to_string()]);
-                    }
-                }
-                continue;
-            }
-            if let Some(old) = self.managed_slots.remove(&slot) {
-                self.defunct_ecm_for_wan(&old.dev);
-            }
-            remove_slot_rules(&existing_rules, slot, table);
-            run_ip(&["route", "flush", "table", &table.to_string()]);
-        }
-
-        // Ensure connected/static routes in `main` win over fwmark policy rules, while
-        // default route (prefix length 0) falls through to per-WAN fwmark tables.
-        if !has_suppress_rule(&existing_rules, SUPPRESS_RULE_PREF) {
-            let pref_s = SUPPRESS_RULE_PREF.to_string();
-            if run_ip(&[
-                "rule",
-                "add",
-                "pref",
-                &pref_s,
-                "lookup",
-                "main",
-                "suppress_prefixlength",
-                "0",
-            ]) {
-                self.installed_suppress = true;
-            }
-        }
-
-        let proc_route = match fs::read_to_string("/proc/net/route") {
-            Ok(routes) => routes,
-            Err(e) => {
-                eprintln!("campus-mwan: read /proc/net/route failed: {e}");
-                return;
-            }
-        };
-
-        for wan in wans {
-            if !wan.enabled {
-                continue;
-            }
-            set_wan_iface_sysctls(&wan.dev);
-
-            let gw = wan
-                .gateway
-                .or_else(|| parse_gateway_from_proc_route(&proc_route, &wan.dev));
-            let wan_ip = discover_iface_ipv4(&wan.dev);
-            let tbl = wan.table_id.to_string();
-
-            // Populate connected subnet routes in the per-WAN table so same-subnet macvlan
-            // nexthop/source lookups never depend exclusively on `main`.
-            for (net_ip, plen) in parse_connected_routes_from_proc_route(&proc_route, &wan.dev) {
-                let cidr = format!("{net_ip}/{plen}");
-                if let Some(ip) = wan_ip {
-                    let ip_s = ip.to_string();
-                    if !run_ip(&[
-                        "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "src", &ip_s,
-                        "table", &tbl,
-                    ]) {
-                        run_ip(&[
-                            "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "table",
-                            &tbl,
-                        ]);
-                    }
-                } else {
-                    run_ip(&[
-                        "route", "replace", &cidr, "dev", &wan.dev, "scope", "link", "table", &tbl,
-                    ]);
+        ok &= suppress;
+        self.installed_suppress = rules.contains(&Rule::Suppress);
+        for wan in cfg.wans.iter().filter(|w| cfg.manage_routes && w.enabled) {
+            let iface = snapshot.interfaces.get(&wan.dev);
+            let gw = wan.gateway.or_else(|| iface.and_then(|i| i.gateway()));
+            let ip = iface.and_then(|i| i.ip);
+            let observed = snapshot
+                .tables
+                .get(&wan.table_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut routes = Vec::new();
+            if let Some(iface) = iface {
+                for (net, bits) in &iface.networks {
+                    routes.push(Route::Connected(
+                        format!("{net}/{bits}"),
+                        wan.dev.clone(),
+                        ip,
+                    ));
                 }
             }
-
-            let ready = if let Some(gw_ip) = gw {
-                let gw_s = gw_ip.to_string();
-                let mut ok = false;
-                if let Some(ip) = wan_ip {
-                    let ip_s = ip.to_string();
-                    ok = run_ip(&[
-                        "route", "replace", "default", "via", &gw_s, "dev", &wan.dev, "src", &ip_s,
-                        "onlink", "table", &tbl,
-                    ]);
+            let mut applied = true;
+            for route in &routes {
+                if !observed.contains(route) {
+                    applied &= route.apply(wan.table_id, "replace", run);
                 }
-                if !ok {
-                    ok = run_ip(&[
-                        "route", "replace", "default", "via", &gw_s, "dev", &wan.dev, "onlink",
-                        "table", &tbl,
-                    ]);
-                }
-                ok || run_ip(&[
-                    "route", "replace", "default", "via", &gw_s, "dev", &wan.dev, "table", &tbl,
-                ])
-            } else if is_p2p_dev(&wan.dev) {
-                run_ip(&[
-                    "route", "replace", "default", "dev", &wan.dev, "table", &tbl,
-                ])
-            } else {
-                false
-            };
+            }
+            let mut ready = applied && (gw.is_some() || is_p2p_dev(&wan.dev));
             if ready {
-                run_ip(&[
-                    "route",
-                    "del",
-                    "unreachable",
-                    "default",
-                    "metric",
-                    "65535",
-                    "table",
-                    &tbl,
-                ]);
-            } else {
-                // Prevent fwmark lookups for an unresolved/down non-P2P WAN table from
-                // falling through to `main` (which would leak pinned traffic onto another WAN).
-                run_ip(&[
-                    "route",
-                    "replace",
-                    "unreachable",
-                    "default",
-                    "metric",
-                    "65535",
-                    "table",
-                    &tbl,
-                ]);
-                run_ip(&["route", "del", "default", "metric", "0", "table", &tbl]);
+                let default = Route::Default(wan.dev.clone(), gw, gw.and(ip));
+                ready = observed.contains(&default) || default.apply(wan.table_id, "replace", run);
+                applied &= ready;
+                if ready {
+                    routes.push(default);
+                }
             }
-
-            let fw_pref_u32 = WAN_RULE_PREF_BASE + wan.slot;
-            let fw_rule_ok =
-                has_fwmark_rule(&existing_rules, fw_pref_u32, wan.fwmark, wan.table_id)
-                    || run_ip(&[
-                        "rule",
-                        "add",
-                        "pref",
-                        &fw_pref_u32.to_string(),
-                        "fwmark",
-                        &format!("{:#x}/{:#x}", wan.fwmark, MWAN_MARK_MASK),
-                        "lookup",
-                        &tbl,
-                    ]);
-            let src_pref = WAN_SRC_RULE_PREF_BASE + wan.slot;
-            sync_source_rule(&existing_rules, src_pref, wan.table_id, wan_ip);
-
-            self.managed_slots.insert(
+            if !ready {
+                if !observed.contains(&Route::Unreachable) {
+                    applied &= Route::Unreachable.apply(wan.table_id, "replace", run);
+                }
+                routes.push(Route::Unreachable);
+            }
+            for stale in observed
+                .iter()
+                .filter(|old| !routes.iter().any(|new| old.same_key(new)))
+            {
+                applied &= stale.apply(wan.table_id, "del", run);
+            }
+            applied &= Rule::Mark(wan.slot, wan.table_id).set(&mut rules, Present, run);
+            if let Some(addr) = ip {
+                applied &= Rule::Source(wan.slot, wan.table_id, addr).set(&mut rules, Present, run);
+            }
+            ok &= applied;
+            ready &= applied && suppress;
+            desired.insert(
                 wan.slot,
                 ManagedSlot {
                     dev: wan.dev.clone(),
                     table_id: wan.table_id,
-                    gateway: gw.filter(|_| ready && fw_rule_ok),
-                    wan_ip,
-                    ready: ready && fw_rule_ok,
+                    gateway: gw.filter(|_| ready),
+                    wan_ip: ip,
+                    ready,
                 },
             );
         }
+
+        // Retire only selectors that belong to our old or current slot/table pairs.
+        // A table can move between slots, so never flush a table still in use.
+        for (slot, id) in previous.iter().copied() {
+            if !desired.get(&slot).is_some_and(|w| w.table_id == id) {
+                ok &= Rule::Mark(slot, id).set(&mut rules, Absent, run);
+            }
+        }
+        for id in previous.iter().map(|&(_, id)| id).collect::<BTreeSet<_>>() {
+            if desired.values().any(|w| w.table_id == id) {
+                continue;
+            }
+            ok &= Rule::Local(id).set(&mut rules, Absent, run);
+            for route in snapshot.tables.get(&id).into_iter().flatten() {
+                ok &= route.apply(id, "del", run);
+            }
+        }
+        for rule in rules.clone() {
+            if let Rule::Source(slot, id, ip) = rule {
+                let next = desired.get(&slot).filter(|s| s.table_id == id);
+                if (next.is_some() || previous.contains(&(slot, id)))
+                    && next.and_then(|s| s.wan_ip) != Some(ip)
+                {
+                    ok &= rule.set(&mut rules, Absent, run);
+                }
+            }
+        }
+        self.managed_slots = desired;
+        self.rule_snapshot = Some(rules);
+        if !cfg.manage_routes {
+            self.local_out_table = None;
+        }
+        if !ok {
+            RouteSyncResult::ApplyFailed
+        } else if cfg.manage_routes && self.has_unresolved_gateway(&cfg.wans) {
+            RouteSyncResult::Unresolved
+        } else {
+            RouteSyncResult::Ready
+        }
     }
 
-    /// Routes router-originated internet traffic (sysntpd NTP, QoS latency prober, opkg/curl)
-    /// through the lowest-metric healthy managed WAN (`pref 1150 iif lo lookup <tbl>`).
-    /// Runs AFTER `pref 900` (connected subnets), `1000+slot` (fwmark auth), and `1100+slot`
-    /// (`from <wan_ip>` health prober), and BEFORE `main` (which may have an unauthenticated
-    /// parent `wan` default route in single-line macvlan multi-dial setups).
     pub fn sync_local_out_rule(&mut self, cfg: &LoadedConfig, runtime_up: &[LinkState]) {
         if !cfg.manage_routes {
             return;
         }
-        let target = pick_local_out_table(&cfg.wans, runtime_up, &self.managed_slots);
-        let Some(existing) = read_ip_rules() else {
-            return;
+        let rules = match self.rule_snapshot.take() {
+            Some(snapshot) => snapshot,
+            None => match read_ip(&["rule", "show"]) {
+                Ok(text) => parse_rules(&text),
+                Err(e) => {
+                    eprintln!("campus-mwan: local output: {e}");
+                    return;
+                }
+            },
         };
-        let pref = LOCAL_OUT_RULE_PREF.to_string();
-        // Recover a stale local-output rule left by a previous instance even
-        // when the new target is None. Restrict removal to our own tables.
+        self.sync_local(cfg, runtime_up, rules, &mut run_ip);
+    }
+
+    fn sync_local(
+        &mut self,
+        cfg: &LoadedConfig,
+        runtime_up: &[LinkState],
+        mut rules: Rules,
+        run: &mut impl FnMut(&[&str]) -> bool,
+    ) {
+        let target = pick_local_out_table(&cfg.wans, runtime_up, &self.managed_slots);
         for slot in self.managed_slots.values() {
-            if target != Some(slot.table_id)
-                && has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, slot.table_id)
+            if Some(slot.table_id) != target
+                && !Rule::Local(slot.table_id).set(&mut rules, Absent, run)
             {
-                remove_local_rule(slot.table_id);
+                eprintln!(
+                    "campus-mwan: failed to retire local output table {}",
+                    slot.table_id
+                );
             }
         }
-        self.local_out_table = None;
-        if let Some(table) = target {
-            if has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, table)
-                || run_ip(&[
-                    "rule",
-                    "add",
-                    "pref",
-                    &pref,
-                    "iif",
-                    "lo",
-                    "lookup",
-                    &table.to_string(),
-                ])
-            {
-                self.local_out_table = Some(table);
-            }
-        }
+        self.local_out_table = target.filter(|&id| Rule::Local(id).set(&mut rules, Present, run));
     }
 
     /// Surgically evicts Qualcomm NSS/ECM hardware-accelerated flows bound to a failed
@@ -335,7 +316,7 @@ impl RouteManager {
 
     /// Optional targeted conntrack flush ONLY for the failed WAN's IP (never global flush).
     pub fn flush_conntrack_for_wan(&self, dev: &str) {
-        if let Some(wan_ip) = discover_iface_ipv4(dev) {
+        if let Some(wan_ip) = addresses().ok().and_then(|map| map.get(dev).copied()) {
             let ip_s = wan_ip.to_string();
             match Command::new("conntrack")
                 .args(["-D", "--reply-dst", &ip_s])
@@ -353,30 +334,35 @@ impl RouteManager {
 
     /// Cleanly removes all `campus-mwan`-managed `ip rule` and routing table entries.
     pub fn cleanup(&mut self) {
+        let mut rules = Rules::new();
         if let Some(table) = self.local_out_table.take() {
-            remove_local_rule(table);
+            rules.insert(Rule::Local(table));
         }
         if self.installed_suppress {
-            run_ip(&[
-                "rule",
-                "del",
-                "pref",
-                &SUPPRESS_RULE_PREF.to_string(),
-                "lookup",
-                "main",
-                "suppress_prefixlength",
-                "0",
-            ]);
-            self.installed_suppress = false;
+            rules.insert(Rule::Suppress);
         }
-        for (slot, wan) in std::mem::take(&mut self.managed_slots) {
-            self.defunct_ecm_for_wan(&wan.dev);
-            remove_mark_rule(slot, wan.table_id);
+        for (&slot, wan) in &self.managed_slots {
+            rules.insert(Rule::Mark(slot, wan.table_id));
             if let Some(ip) = wan.wan_ip {
-                remove_source_rule(WAN_SRC_RULE_PREF_BASE + slot, wan.table_id, ip);
+                rules.insert(Rule::Source(slot, wan.table_id, ip));
             }
-            run_ip(&["route", "flush", "table", &wan.table_id.to_string()]);
         }
+        for rule in rules.clone() {
+            rule.set(&mut rules, Absent, &mut run_ip);
+        }
+        for wan in std::mem::take(&mut self.managed_slots).into_values() {
+            self.defunct_ecm_for_wan(&wan.dev);
+            run_ip(&[
+                "route",
+                "flush",
+                "table",
+                &wan.table_id.to_string(),
+                "proto",
+                PROTOCOL,
+            ]);
+        }
+        self.installed_suppress = false;
+        self.rule_snapshot = None;
     }
 }
 
@@ -421,10 +407,9 @@ fn pick_local_out_table(
         if !is_up {
             continue;
         }
-        let has_route = managed_slots.get(&wan.slot).map_or_else(
-            || is_p2p_dev(&wan.dev) || wan.gateway.is_some(),
-            |slot| slot.ready,
-        );
+        let has_route = managed_slots
+            .get(&wan.slot)
+            .is_some_and(|s| s.ready && s.dev == wan.dev && s.table_id == wan.table_id);
         if !has_route {
             continue;
         }
@@ -446,6 +431,9 @@ fn set_global_multiwan_arp_sysctls() {
 
 fn write_sysctl(scope: &str, key: &str, value: &[u8]) {
     let path = format!("/proc/sys/net/ipv4/conf/{scope}/{key}");
+    if fs::read(&path).is_ok_and(|v| v == value) {
+        return;
+    }
     if let Err(e) = fs::write(&path, value) {
         eprintln!("campus-mwan: write {path} failed: {e}");
     }
@@ -492,118 +480,24 @@ fn set_wan_iface_sysctls(dev: &str) {
     }
 }
 
-pub fn parse_gateway_from_proc_route(content: &str, dev: &str) -> Option<Ipv4Addr> {
-    let mut best: Option<(u32, Ipv4Addr)> = None;
-    for line in content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 8 || cols[7] != "00000000" {
-            continue;
-        }
-        if cols[0] != dev {
-            continue;
-        }
-        // Destination == 00000000 (default route)
-        if cols[1] != "00000000" {
-            continue;
-        }
-        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
-        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
-        if (flags & 0x3) != 0x3 {
-            continue;
-        }
-        let (Ok(gw_raw), Ok(metric)) = (u32::from_str_radix(cols[2], 16), cols[6].parse::<u32>())
-        else {
-            continue;
-        };
-        let gw = Ipv4Addr::from(gw_raw.to_ne_bytes());
-        if best.is_none_or(|(bm, _)| metric < bm) {
-            best = Some((metric, gw));
-        }
-    }
-    best.map(|(_, ip)| ip)
-}
-
-/// Parses direct connected subnet routes (`RTF_UP` without `RTF_GATEWAY`) for `dev`.
-pub fn parse_connected_routes_from_proc_route(content: &str, dev: &str) -> Vec<(Ipv4Addr, u32)> {
-    let mut out = Vec::new();
-    for line in content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 8 || cols[0] != dev {
-            continue;
-        }
-        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
-        // RTF_UP (0x1) and NOT RTF_GATEWAY (0x2)
-        if (flags & 0x3) != 0x1 {
-            continue;
-        }
-        let Ok(dst_raw) = u32::from_str_radix(cols[1], 16) else {
-            continue;
-        };
-        let Ok(mask_raw) = u32::from_str_radix(cols[7], 16) else {
-            continue;
-        };
-        let mask_host = u32::from_be_bytes(mask_raw.to_ne_bytes());
-        if mask_host == 0 {
-            continue;
-        }
-        let plen = mask_host.leading_ones();
-        // Skip non-contiguous masks (including /32 host routes is valid)
-        if plen == 0 || plen > 32 || (plen < 32 && (mask_host << plen) != 0) {
-            continue;
-        }
-        let net_ip = Ipv4Addr::from(dst_raw.to_ne_bytes());
-        if !out.contains(&(net_ip, plen)) {
-            out.push((net_ip, plen));
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "linux")]
-fn discover_iface_ipv4(dev: &str) -> Option<Ipv4Addr> {
-    use std::ffi::CString;
-
-    let cdev = CString::new(dev).ok()?;
-    let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: ifaddrs is a writable out-pointer, freed once below only on success.
-    if unsafe { libc::getifaddrs(&mut ifaddrs) } != 0 || ifaddrs.is_null() {
-        return None;
-    }
-
-    let mut found = None;
-    let mut cur = ifaddrs;
-    while !cur.is_null() {
-        // SAFETY: cur is a non-null node of the still-owned getifaddrs list.
-        let ifa = unsafe { &*cur };
-        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
-            // SAFETY: Both non-null names are NUL-terminated and alive through strcmp.
-            let name_match = unsafe { libc::strcmp(ifa.ifa_name, cdev.as_ptr()) == 0 };
-            // SAFETY: The non-null address contains at least the common sockaddr family field.
-            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
-            if name_match && family == libc::AF_INET {
-                // SAFETY: AF_INET selects sockaddr_in. Read only the initialized address field.
-                let addr = unsafe { (*ifa.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr };
-                found = Some(Ipv4Addr::from(u32::from_be(addr)));
-                break;
-            }
-        }
-        cur = ifa.ifa_next;
-    }
-    // SAFETY: This is the original successful list head and no node is accessed after free.
-    unsafe {
-        libc::freeifaddrs(ifaddrs);
-    }
-    found
-}
-
-#[cfg(not(target_os = "linux"))]
-fn discover_iface_ipv4(_dev: &str) -> Option<Ipv4Addr> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_gateway_from_proc_route(main: &str, dev: &str) -> Option<Ipv4Addr> {
+        Snapshot::parse(String::new(), "", main)
+            .interfaces
+            .get(dev)?
+            .gateway()
+    }
+
+    fn parse_connected_routes_from_proc_route(main: &str, dev: &str) -> Vec<(Ipv4Addr, u32)> {
+        Snapshot::parse(String::new(), "", main)
+            .interfaces
+            .remove(dev)
+            .unwrap_or_default()
+            .networks
+    }
 
     #[test]
     fn parses_lowest_metric_default_gateway_from_proc_net_route() {
@@ -652,26 +546,16 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
 1002:\tfrom all fwmark 0xc000000/0xfc000000 lookup 1002
 1102:\tfrom 10.9.212.155 lookup 1002
 ";
-        assert!(has_suppress_rule(rules, 900));
-        assert!(has_fwmark_rule(rules, 1000, 0x0400_0000, 1000));
-        assert!(has_fwmark_rule(rules, 1002, 0x0c00_0000, 1002));
-        assert!(!has_fwmark_rule(rules, 1001, 0x0800_0000, 1001));
-        assert!(has_src_rule(
-            rules,
-            1102,
-            Ipv4Addr::new(10, 9, 212, 155),
-            1002
-        ));
-        assert!(!has_src_rule(
-            rules,
-            1102,
-            Ipv4Addr::new(10, 9, 212, 156),
-            1002
-        ));
-
-        let local_rules = "1150:\tfrom all iif lo lookup 1001\n";
-        assert!(has_local_out_rule(local_rules, 1150, 1001));
-        assert!(!has_local_out_rule(local_rules, 1150, 1000));
+        let rules = parse_rules(rules);
+        assert!(rules.contains(&Rule::Suppress));
+        assert!(rules.contains(&Rule::Mark(0, 1000)));
+        assert!(rules.contains(&Rule::Mark(2, 1002)));
+        assert!(!rules.contains(&Rule::Mark(1, 1001)));
+        assert!(rules.contains(&Rule::Source(2, 1002, Ipv4Addr::new(10, 9, 212, 155))));
+        assert!(!rules.contains(&Rule::Source(2, 1002, Ipv4Addr::new(10, 9, 212, 156))));
+        let local = parse_rules("1150: from all iif lo lookup 1001");
+        assert!(local.contains(&Rule::Local(1001)));
+        assert!(!local.contains(&Rule::Local(1000)));
     }
 
     #[test]
@@ -697,7 +581,21 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
             make_wan(0, "mdw1", 100, Some(Ipv4Addr::new(10, 9, 212, 254))),
             make_wan(1, "mdm2", 110, Some(Ipv4Addr::new(10, 9, 212, 254))),
         ];
-        let slots = BTreeMap::new();
+        let slots = wans
+            .iter()
+            .map(|w| {
+                (
+                    w.slot,
+                    ManagedSlot {
+                        dev: w.dev.clone(),
+                        table_id: w.table_id,
+                        gateway: w.gateway,
+                        wan_ip: None,
+                        ready: true,
+                    },
+                )
+            })
+            .collect();
         assert_eq!(
             pick_local_out_table(&wans, &[LinkState::Up, LinkState::Up], &slots),
             Some(1000)
@@ -728,6 +626,137 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         assert!(!is_valid_mac_str("00:00:00:00:00:00"));
         assert!(!is_valid_mac_str("00:e0:4c:6a:ad"));
         assert!(!is_valid_mac_str("00-e0-4c-6a-ad-b1"));
+    }
+
+    fn steady(n: usize) -> (LoadedConfig, Snapshot) {
+        use std::fmt::Write;
+        let mut config = String::new();
+        let mut rules = String::from(
+            "900: from all lookup 254 suppress_prefixlength 0\n1150: from all iif lo lookup 1000\n",
+        );
+        let mut main = String::from("Iface\n");
+        let mut tables = String::new();
+        for i in 0..n {
+            let table = 1000 + i;
+            let dev = format!("mw{i}");
+            writeln!(
+                config,
+                "wan w{i} {dev} 1 {i} {table} none - 2000 1000 3 2 -"
+            )
+            .unwrap();
+            writeln!(main,"{dev} 00000000 0101630A 0003 0 0 10 00000000\n{dev} 0001630A 00000000 0001 0 0 0 00FFFFFF").unwrap();
+            writeln!(rules,"{table}: from all fwmark {:#x}/0xfc000000 lookup {table}\n{}: from 10.99.1.2 lookup {table}",mwan_common::wan_slot_mark(i as u32),1100+i).unwrap();
+            writeln!(tables,"10.99.1.0/24 dev {dev} table {table} proto 242 scope 253 src 10.99.1.2\ndefault via 10.99.1.1 dev {dev} table {table} proto 242 src 10.99.1.2 onlink").unwrap();
+        }
+        let mut snapshot = Snapshot::parse(rules, &tables, &main);
+        for dev in snapshot.interfaces.values_mut() {
+            dev.ip = Some(Ipv4Addr::new(10, 99, 1, 2));
+        }
+        (crate::config::parse_config_str(&config).unwrap(), snapshot)
+    }
+
+    #[test]
+    fn ten_steady_passes_need_only_two_snapshot_reads_each() {
+        for n in [4, 8, 24] {
+            let mut manager = RouteManager::new();
+            let mut mutations = Vec::new();
+            let mut record = |args: &[&str]| {
+                mutations.push(args.join(" "));
+                true
+            };
+            for _ in 0..10 {
+                let (cfg, snapshot) = steady(n);
+                assert_eq!(
+                    manager.reconcile(&cfg, Ok(snapshot), &mut record),
+                    RouteSyncResult::Ready
+                );
+                let rules = manager.rule_snapshot.take().unwrap();
+                manager.sync_local(&cfg, &vec![LinkState::Up; n], rules, &mut record);
+                assert_eq!(manager.local_out_table, Some(1000));
+            }
+            assert!(mutations.is_empty(), "{mutations:?}");
+            println!(
+                "W9 {n} WANs x10: old {} calls/pass ({} writes) -> 2 reads, {} writes total",
+                2 + 3 * n,
+                3 * n,
+                mutations.len()
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_failure_preserves_identity_and_install_failure_is_not_ready() {
+        let (cfg, snapshot) = steady(1);
+        let mut manager = RouteManager::new();
+        assert_eq!(
+            manager.reconcile(&cfg, Ok(snapshot), &mut |_| true),
+            RouteSyncResult::Ready
+        );
+        let mut replacement = cfg.clone();
+        replacement.wans[0].dev = "mw_new".into();
+        replacement.wans[0].table_id = 1200;
+        replacement.wans[0].gateway = Some(Ipv4Addr::new(10, 99, 1, 1));
+        for failure in ["rules", "route tables", "/proc/net/route", "getifaddrs"] {
+            let result = manager.reconcile(&replacement, Err(failure.into()), &mut |_| {
+                panic!("mutated after failed preflight")
+            });
+            assert_eq!(result, RouteSyncResult::SnapshotFailed(failure.into()));
+            assert!(manager.has_route(&cfg.wans[0]));
+            assert!(!manager.has_route(&replacement.wans[0]));
+        }
+        assert_eq!(
+            manager.reconcile(&replacement, Ok(steady(1).1), &mut |args| !args
+                .starts_with(&["route", "replace", "default"])),
+            RouteSyncResult::ApplyFailed
+        );
+        assert!(!manager.has_route(&replacement.wans[0]));
+        assert_eq!(
+            manager.reconcile(&replacement, Ok(Snapshot::default()), &mut |_| true),
+            RouteSyncResult::Ready
+        );
+        assert!(manager.has_route(&replacement.wans[0]));
+        replacement.wans[0].gateway = None;
+        assert_eq!(
+            manager.reconcile(&replacement, Ok(Snapshot::default()), &mut |_| true),
+            RouteSyncResult::Unresolved
+        );
+        assert!(!manager.has_route(&replacement.wans[0]));
+        println!(
+            "W7 four failed preflights: 0 retirements, stale readiness rejected, install retried"
+        );
+    }
+
+    #[test]
+    fn repairs_only_missing_rule_changed_gateway_and_retired_owned_prefix() {
+        let (mut cfg, mut snapshot) = steady(4);
+        cfg.wans[2].gateway = Some(Ipv4Addr::new(10, 99, 1, 254));
+        snapshot.rules = snapshot
+            .rules
+            .replace("1002: from all fwmark", "1234: from all fwmark");
+        snapshot
+            .tables
+            .get_mut(&1002)
+            .unwrap()
+            .push(Route::Connected("10.98.1.0/24".into(), "mw2".into(), None));
+        let foreign = Snapshot::parse(
+            String::new(),
+            "10.98.1.0/24 dev mw2 table 1002 proto 99 scope link",
+            "",
+        );
+        assert!(foreign.tables.is_empty());
+        let mut manager = RouteManager::new();
+        let mut calls = Vec::new();
+        assert_eq!(
+            manager.reconcile(&cfg, Ok(snapshot), &mut |args| {
+                calls.push(args.join(" "));
+                true
+            }),
+            RouteSyncResult::Ready
+        );
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].contains("default via 10.99.1.254 dev mw2"));
+        assert!(calls[1].contains("route del 10.98.1.0/24 dev mw2"));
+        assert!(calls[2].contains("rule add pref 1002"));
     }
 
     #[test]

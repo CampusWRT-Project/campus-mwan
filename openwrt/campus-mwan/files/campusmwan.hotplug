@@ -12,15 +12,44 @@
 
   [ "$(uci -q get campusmwan.main.enabled)" = "1" ] || exit 0
   case "$INTERFACE" in
-    md_[wm]*) ;;
+    lan|md_[wm]*) ;;
     *) [ "$(uci -q get "campusmwan.$INTERFACE")" = "interface" ] || exit 0 ;;
   esac
 
   lock_file=/var/lock/campusmwan-hotplug.lock
-  lock "$lock_file" || exit 1
-  trap 'lock -u "$lock_file"' EXIT
-  if ! /etc/init.d/campusmwan reload; then
-    logger -t campusmwan "Reload failed after $ACTION on $INTERFACE"
-    exit 1
+  pending="$lock_file.pending"
+  urgent="$lock_file.down"
+  [ "$ACTION" != ifdown ] || : > "$urgent" || exit 1
+  : > "$pending" || exit 1
+
+  # Mark dirty before waiting. An arrival between the final check and unlock
+  # takes the lock next and consumes its own marker.
+  drain_events() (
+    lock "$lock_file" || exit 1
+    trap 'lock -u "$lock_file"' EXIT
+    while [ -f "$pending" ]; do
+      for tick in 1 2 3 4 5; do
+        rm -f "$pending" || exit 1
+        [ ! -f "$urgent" ] || break
+        if command -v usleep >/dev/null 2>&1; then
+          usleep 200000
+        else
+          sleep 0.2 2>/dev/null || sleep 1
+        fi
+        [ -f "$pending" ] || break
+      done
+      rm -f "$urgent" || exit 1
+      if ! /etc/init.d/campusmwan reload; then
+        logger -t campusmwan "Reload failed after $ACTION on $INTERFACE"
+        exit 1
+      fi
+    done
+  )
+
+  # Let netifd dispatch subsequent updates during the debounce window.
+  if [ "$ACTION" = ifdown ]; then
+    drain_events
+  else
+    drain_events </dev/null >/dev/null 2>&1 &
   fi
 )

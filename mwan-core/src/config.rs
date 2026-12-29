@@ -38,7 +38,7 @@ impl ProbeMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WanConfig {
     pub slot: u32,
     pub name: String,
@@ -57,7 +57,7 @@ pub struct WanConfig {
     pub up_count: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpmPolicyEntry {
     pub net_host: u32,
     pub prefix_len: u32,
@@ -65,13 +65,13 @@ pub struct LpmPolicyEntry {
     pub rule: PolicyRule,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientPolicyEntry {
     pub ip_host: u32,
     pub rule: PolicyRule,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub global: GlobalConfig,
     pub manage_routes: bool,

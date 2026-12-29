@@ -32,18 +32,51 @@ const methods = {
 		call: function() {
 			const raw = readfile('/tmp/campus-mwan/mwan_stats.json');
 			let data = null;
-			if (raw) {
+			let reason = 'corrupt';
+			if (raw == null) {
+				const u = cursor();
+				reason = u && u.get('campusmwan', 'main', 'enabled') == '0' ? 'disabled' : 'absent';
+			} else {
 				try { data = json(raw); } catch (e) { data = null; }
 				if (type(data) != 'object' || type(data.global) != 'object' ||
-				    type(data.wans) != 'array' || type(data.ts) != 'int')
+				    type(data.wans) != 'array' || type(data.ts) != 'int' ||
+				    type(data.enabled) != 'bool' ||
+				    type(data.global.healthy_wans) != 'int' ||
+				    type(data.global.configured_wans) != 'int' ||
+				    data.global.configured_wans != length(data.wans) ||
+				    data.global.healthy_wans < 0 ||
+				    data.global.healthy_wans > data.global.configured_wans)
 					data = null;
+				if (data) {
+					for (let wan in data.wans) {
+						if (type(wan) != 'object' || type(wan.up) != 'bool') {
+							data = null;
+							break;
+						}
+					}
+				}
 			}
-			const age = data ? (time() - (data.ts ?? 0)) : 999;
-			const running = !!(data && age >= -5 && age < 10);
-			if (!running) {
+			const age = data ? time() - data.ts : null;
+			if (data) {
+				if (age < -5)
+					reason = 'clock_skew';
+				else if (age >= 10)
+					reason = 'stale';
+				else if (!data.enabled)
+					reason = 'disabled';
+				else if (!data.global.configured_wans)
+					reason = 'empty';
+				else if (!data.global.healthy_wans)
+					reason = 'unhealthy';
+				else
+					reason = data.global.healthy_wans < data.global.configured_wans ? 'degraded' : 'healthy';
+			}
+			if (!data || !data.enabled || age < -5 || age >= 10) {
 				return {
 					running: false,
-					ts: time(),
+					reason,
+					age_s: age,
+					ts: data?.ts ?? null,
 					uptime_s: 0,
 					iface: data?.iface || 'br-lan',
 					mode: data?.mode || 'failover',
@@ -60,6 +93,8 @@ const methods = {
 				};
 			}
 			data.running = true;
+			data.age_s = age;
+			data.reason = reason;
 			return data;
 		}
 	},

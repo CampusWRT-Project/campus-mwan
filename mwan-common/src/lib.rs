@@ -44,7 +44,7 @@ pub const fn ipv4_to_lpm_key(ip_host: u32) -> u32 {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlobalConfig {
     pub enabled: u32,
     pub default_mode: u32,
@@ -94,7 +94,7 @@ pub struct WanState {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WanSchedule {
     /// Precomputed best healthy WAN slot for MODE_FAILOVER (-1 if no WAN healthy).
     pub best_failover: i32,
@@ -120,7 +120,7 @@ impl Default for WanSchedule {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyRule {
     /// RULE_ACTION_DEFAULT / RULE_ACTION_PIN / RULE_ACTION_MODE.
     pub action: u32,
@@ -279,6 +279,16 @@ pub fn select_wan_slot(wans: &[WanState; MAX_WANS], wan_count: u32, mode: u32, h
 
 /// Builds an O(1) `WanSchedule` snapshot from the current `WAN_TABLE` for zero-loop eBPF lookup.
 pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanSchedule {
+    update_wan_schedule(wans, wan_count, &WanSchedule::default())
+}
+
+/// Keep surviving assignments up to each new quota, then smooth only the deficits.
+/// The caller translates previous slot numbers when identities move on reload.
+pub fn update_wan_schedule(
+    wans: &[WanState; MAX_WANS],
+    wan_count: u32,
+    previous: &WanSchedule,
+) -> WanSchedule {
     let mut sched = WanSchedule::default();
     let limit = if (wan_count as usize) > MAX_WANS {
         MAX_WANS
@@ -365,13 +375,29 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
         assigned += 1;
     }
 
-    // Smooth Weighted Round-Robin (Nginx SWRR) over the target slot counts so every
-    // contiguous window of `weighted_ring` matches the configured weight ratio.
+    sched.weighted_ring.fill(u8::MAX);
+    let mut holes = WEIGHT_TABLE_LEN;
+    if previous.weighted_valid != 0 {
+        for (entry, &old) in sched.weighted_ring.iter_mut().zip(&previous.weighted_ring) {
+            if let Some(quota) = counts.get_mut(usize::from(old)) {
+                if *quota > 0 {
+                    *entry = old;
+                    *quota -= 1;
+                    holes -= 1;
+                }
+            }
+        }
+    }
+    // Cold starts use the original smooth weighted round-robin order.
     let mut cur_w = [0i64; MAX_WANS];
     let mut rem_counts = counts;
-    let total_slots = WEIGHT_TABLE_LEN as i64;
+    let total_slots = holes as i64;
     let mut pos = 0usize;
     while pos < WEIGHT_TABLE_LEN {
+        if sched.weighted_ring[pos] != u8::MAX {
+            pos += 1;
+            continue;
+        }
         let mut best_i: Option<usize> = None;
         let mut best_w: i64 = i64::MIN;
         i = 0;
@@ -401,7 +427,64 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+
+    fn quotas(s: &WanSchedule) -> [usize; MAX_WANS] {
+        let mut q = [0; MAX_WANS];
+        for slot in s.weighted_ring {
+            q[usize::from(slot)] += 1;
+        }
+        q
+    }
+
+    fn moved(a: &WanSchedule, b: &WanSchedule) -> usize {
+        a.weighted_ring
+            .iter()
+            .zip(b.weighted_ring)
+            .filter(|(x, y)| **x != *y)
+            .count()
+    }
+
+    #[test]
+    fn retained_schedule_moves_only_excess_buckets() {
+        for (n, rebuilt, retained) in [(4, 98, 32), (8, 114, 16), (20, 128, 7), (24, 128, 6)] {
+            let mut wans = core::array::from_fn(|i| mk_wan(1, 1, 10, 0, i as u32));
+            let old = compute_wan_schedule(&wans, n);
+            for slot in 0..n as usize {
+                wans[slot].up = 0;
+                let cold = compute_wan_schedule(&wans, n);
+                let next = update_wan_schedule(&wans, n, &old);
+                assert_eq!(quotas(&cold), quotas(&next));
+                assert_eq!(moved(&old, &next), quotas(&old)[slot]);
+                if slot == 0 {
+                    assert_eq!(
+                        (moved(&old, &cold), moved(&old, &next)),
+                        (rebuilt, retained)
+                    );
+                    std::println!("D5 {n} WANs: {rebuilt} -> {retained} moved buckets");
+                }
+                wans[slot].up = 1;
+                let restored = update_wan_schedule(&wans, n, &next);
+                assert_eq!(quotas(&restored), quotas(&old));
+                assert_eq!(moved(&next, &restored), quotas(&old)[slot]);
+                assert_eq!(restored, update_wan_schedule(&wans, n, &restored));
+            }
+            for (first, other) in [(3, 1), (1, 100)] {
+                for (i, w) in wans.iter_mut().enumerate() {
+                    w.weight = if i == 0 { first } else { other };
+                }
+                let next = update_wan_schedule(&wans, n, &old);
+                assert_eq!(quotas(&next), quotas(&compute_wan_schedule(&wans, n)));
+                let delta: usize = quotas(&next)
+                    .iter()
+                    .zip(quotas(&old))
+                    .map(|(a, b)| a.abs_diff(b))
+                    .sum();
+                assert_eq!(moved(&old, &next) * 2, delta);
+            }
+        }
+    }
 
     fn mk_wan(up: u32, weight: u32, metric: u32, rtt_us: u32, slot: u32) -> WanState {
         WanState {

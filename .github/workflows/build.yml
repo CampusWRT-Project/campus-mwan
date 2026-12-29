@@ -1,0 +1,36 @@
+name: Linux checks
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check packaged classifier
+        run: python3 scripts/check-elf.py openwrt/campus-mwan/files/mwan-ebpf
+      - name: Check OpenWrt files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox
+          for script in openwrt/campus-mwan/files/campusmwan.{init,hotplug}; do
+            sh -n "$script"
+            dash -n "$script"
+            busybox ash -n "$script"
+          done
+          for script in scripts/e2e-*.sh; do bash -n "$script"; done
+          for json in $(git ls-files 'openwrt/*.json'); do
+            python3 -m json.tool "$json" >/dev/null
+          done
+          node --check openwrt/luci-app-campus-mwan/htdocs/luci-static/resources/view/campusmwan/main.js
+      - name: Check Rust workspace
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --locked -p mwan-core

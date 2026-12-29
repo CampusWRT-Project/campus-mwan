@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mwan_common::{GlobalCounters, WanCounters, MWAN_EBPF_ABI_VERSION};
 
@@ -17,6 +16,7 @@ pub struct WanRuntimeState {
     pub rtt_us: u32,
     pub loss_pct: f64,
     pub last_change: Instant,
+    pub probe_failed: bool,
 }
 
 impl WanRuntimeState {
@@ -26,36 +26,58 @@ impl WanRuntimeState {
             rtt_us: 0,
             loss_pct: 0.0,
             last_change: Instant::now(),
+            probe_failed: false,
         }
     }
 }
 
-struct PrevWanCounters {
-    wan_bytes: u64,
-    wan_pkts: u64,
-    dev_rx_bytes: u64,
-    dev_tx_bytes: u64,
+#[derive(Default)]
+struct Rate {
+    baseline: Option<(u64, Duration)>,
+}
+
+impl Rate {
+    fn sample(&mut self, value: Option<u64>, now: Duration) -> u64 {
+        let Some(current) = value else {
+            return 0;
+        };
+        let (previous, at) = *self.baseline.get_or_insert((current, now));
+        let dt = now.saturating_sub(at);
+        if dt < Duration::from_millis(50) {
+            return 0;
+        }
+        self.baseline = Some((current, now));
+        (current.saturating_sub(previous) as f64 / dt.as_secs_f64()) as u64
+    }
+}
+
+#[derive(Default)]
+struct SlotStats {
+    name: String,
     dev: String,
-    slot: u32,
+    totals: WanCounters,
+    bytes: Rate,
+    packets: Rate,
+    rx: Rate,
+    tx: Rate,
 }
 
 pub struct StatsExporter {
     start: Instant,
-    last_tick: Instant,
-    prev_global_bytes: u64,
-    prev_global_pkts: u64,
-    prev_by_name: HashMap<String, PrevWanCounters>,
+    global: GlobalCounters,
+    bytes: Rate,
+    packets: Rate,
+    slots: Vec<SlotStats>,
 }
 
 impl StatsExporter {
     pub fn new() -> Self {
-        let now = Instant::now();
         Self {
-            start: now,
-            last_tick: now,
-            prev_global_bytes: 0,
-            prev_global_pkts: 0,
-            prev_by_name: HashMap::new(),
+            start: Instant::now(),
+            global: GlobalCounters::default(),
+            bytes: Rate::default(),
+            packets: Rate::default(),
+            slots: Vec::new(),
         }
     }
 
@@ -66,62 +88,70 @@ impl StatsExporter {
         cfg: &LoadedConfig,
         runtime: &[WanRuntimeState],
         gateways: &[Option<Ipv4Addr>],
-        (g, wans): (&GlobalCounters, &[WanCounters]),
+        (global, wans): (Option<GlobalCounters>, &[Option<WanCounters>]),
     ) -> Result<(), String> {
-        let now = Instant::now();
-        let dt_s = now.duration_since(self.last_tick).as_secs_f64();
-        let valid_dt = dt_s >= 0.05;
-        let total_bps = if valid_dt {
-            (g.total_bytes.saturating_sub(self.prev_global_bytes) as f64 / dt_s) as u64
-        } else {
-            0
-        };
-        let total_pps = if valid_dt {
-            (g.total_pkts.saturating_sub(self.prev_global_pkts) as f64 / dt_s) as u64
-        } else {
-            0
-        };
+        let json = self.render(iface, cfg, runtime, gateways, (global, wans));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create stats directory {} failed: {e}", parent.display()))?;
+        }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        remove_if_present(&tmp)
+            .map_err(|e| format!("remove stale stats {} failed: {e}", tmp.display()))?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open stats tmp {} failed: {e}", tmp.display()))?;
+        let result = f
+            .write_all(json.as_bytes())
+            .and_then(|_| fs::rename(&tmp, path));
+        if let Err(err) = result {
+            if let Err(e) = remove_if_present(&tmp) {
+                eprintln!("campus-mwan: remove {} failed: {e}", tmp.display());
+            }
+            return Err(format!("publish stats {} failed: {err}", path.display()));
+        }
+        Ok(())
+    }
 
-        // Sample actual kernel NIC RX/TX byte counters per WAN keyed by WAN name so
-        // reordering/removing WANs on SIGHUP never produces cross-WAN throughput spikes.
-        let mut dev_stats: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(cfg.wans.len());
+    fn render(
+        &mut self,
+        iface: &str,
+        cfg: &LoadedConfig,
+        runtime: &[WanRuntimeState],
+        gateways: &[Option<Ipv4Addr>],
+        (global, wans): (Option<GlobalCounters>, &[Option<WanCounters>]),
+    ) -> String {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.start);
+        let total_bps = self.bytes.sample(global.map(|g| g.total_bytes), elapsed);
+        let total_pps = self.packets.sample(global.map(|g| g.total_pkts), elapsed);
+        if let Some(sample) = global {
+            self.global = sample;
+        }
+        let g = self.global;
+        self.slots.resize_with(cfg.wans.len(), SlotStats::default);
         let mut total_dev_rx_bps: u64 = 0;
         let mut total_dev_tx_bps: u64 = 0;
-        for wc in &cfg.wans {
-            let cur_rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
-            let cur_tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
-            let prev = self
-                .prev_by_name
-                .get(&wc.name)
-                .filter(|p| p.dev == wc.dev && p.slot == wc.slot);
-            let (rx_bps, tx_bps) = if let Some(p) = prev.filter(|_| valid_dt) {
-                (
-                    (cur_rx.saturating_sub(p.dev_rx_bytes) as f64 / dt_s) as u64,
-                    (cur_tx.saturating_sub(p.dev_tx_bytes) as f64 / dt_s) as u64,
-                )
-            } else {
-                (0, 0)
-            };
+        let mut dev_stats = Vec::with_capacity(cfg.wans.len());
+        for (wc, slot) in cfg.wans.iter().zip(&mut self.slots) {
+            if slot.name != wc.name || slot.dev != wc.dev {
+                *slot = SlotStats {
+                    name: wc.name.clone(),
+                    dev: wc.dev.clone(),
+                    ..Default::default()
+                };
+            }
+            let rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
+            let tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
+            let rx_bps = slot.rx.sample(rx, elapsed);
+            let tx_bps = slot.tx.sample(tx, elapsed);
             total_dev_rx_bps = total_dev_rx_bps.saturating_add(rx_bps);
             total_dev_tx_bps = total_dev_tx_bps.saturating_add(tx_bps);
-            dev_stats.push((cur_rx, cur_tx, rx_bps, tx_bps));
-            if prev.is_none() {
-                let cnt = wans.get(wc.slot as usize).copied().unwrap_or_default();
-                self.prev_by_name.insert(
-                    wc.name.clone(),
-                    PrevWanCounters {
-                        wan_bytes: cnt.bytes,
-                        wan_pkts: cnt.pkts,
-                        dev_rx_bytes: cur_rx,
-                        dev_tx_bytes: cur_tx,
-                        dev: wc.dev.clone(),
-                        slot: wc.slot,
-                    },
-                );
-            }
+            dev_stats.push((rx, tx, rx_bps, tx_bps));
         }
-        self.prev_by_name
-            .retain(|name, _| cfg.wans.iter().any(|w| &w.name == name));
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -171,6 +201,7 @@ impl StatsExporter {
         json.push_str(&format!("\"sticky_misses\":{},", g.sticky_misses));
         json.push_str(&format!("\"failover_reroutes\":{},", g.failover_reroutes));
         json.push_str(&format!("\"no_wan_up\":{},", g.no_wan_up));
+        json.push_str(&format!("\"stats_valid\":{},", global.is_some()));
         json.push_str(&format!("\"healthy_wans\":{healthy_wans},"));
         json.push_str(&format!("\"configured_wans\":{}", cfg.wans.len()));
         json.push_str("},");
@@ -187,22 +218,21 @@ impl StatsExporter {
                 json.push(',');
             }
             let rt = runtime.get(i);
-            let cnt = wans.get(i).copied().unwrap_or_default();
-            let prev_w = self.prev_by_name.get(&wc.name);
-            let bps = if valid_dt {
-                let pb = prev_w.map(|p| p.wan_bytes).unwrap_or(0);
-                (cnt.bytes.saturating_sub(pb) as f64 / dt_s) as u64
-            } else {
-                0
-            };
-            let pps = if valid_dt {
-                let pp = prev_w.map(|p| p.wan_pkts).unwrap_or(0);
-                (cnt.pkts.saturating_sub(pp) as f64 / dt_s) as u64
-            } else {
-                0
-            };
-            let (dev_rx_bytes, dev_tx_bytes, dev_rx_bps, dev_tx_bps) =
-                dev_stats.get(i).copied().unwrap_or((0, 0, 0, 0));
+            let slot = &mut self.slots[i];
+            let sample = wans.get(i).copied().flatten();
+            let bps = slot.bytes.sample(sample.map(|s| s.bytes), elapsed);
+            let pps = slot.packets.sample(sample.map(|s| s.pkts), elapsed);
+            if let Some(value) = sample {
+                slot.totals = value;
+            }
+            let cnt = slot.totals;
+            let (rx, tx, dev_rx_bps, dev_tx_bps) = dev_stats[i];
+            let dev_rx_bytes = rx
+                .or_else(|| slot.rx.baseline.map(|b| b.0))
+                .unwrap_or_default();
+            let dev_tx_bytes = tx
+                .or_else(|| slot.tx.baseline.map(|b| b.0))
+                .unwrap_or_default();
             let gw_str = gateways
                 .get(i)
                 .and_then(|g| *g)
@@ -240,49 +270,21 @@ impl StatsExporter {
             json.push_str(&format!("\"dev_tx_bps\":{dev_tx_bps},"));
             json.push_str(&format!("\"sticky_hits\":{},", cnt.sticky_hits));
             json.push_str(&format!("\"failover_reroutes\":{},", cnt.failover_reroutes));
+            json.push_str(&format!(
+                "\"stats_valid\":{},\"rx_valid\":{},\"tx_valid\":{},",
+                sample.is_some(),
+                rx.is_some(),
+                tx.is_some()
+            ));
+            if rt.is_some_and(|r| r.probe_failed) {
+                json.push_str("\"reason\":\"probe_spawn_failed\",");
+            }
             json.push_str(&format!("\"last_change_ago_s\":{ago_s}"));
             json.push('}');
-
-            if valid_dt {
-                if let Some(entry) = self.prev_by_name.get_mut(&wc.name) {
-                    entry.dev_rx_bytes = dev_rx_bytes;
-                    entry.dev_tx_bytes = dev_tx_bytes;
-                    entry.wan_bytes = cnt.bytes;
-                    entry.wan_pkts = cnt.pkts;
-                }
-            }
         }
         json.push_str("]}\n");
 
-        if valid_dt {
-            self.last_tick = now;
-            self.prev_global_bytes = g.total_bytes;
-            self.prev_global_pkts = g.total_pkts;
-        }
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create stats directory {} failed: {e}", parent.display()))?;
-        }
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        remove_if_present(&tmp)
-            .map_err(|e| format!("remove stale stats {} failed: {e}", tmp.display()))?;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("open stats tmp {} failed: {e}", tmp.display()))?;
-        let result = f
-            .write_all(json.as_bytes())
-            .and_then(|_| fs::rename(&tmp, path));
-        if let Err(err) = result {
-            if let Err(e) = remove_if_present(&tmp) {
-                eprintln!("campus-mwan: remove {} failed: {e}", tmp.display());
-            }
-            return Err(format!("publish stats {} failed: {err}", path.display()));
-        }
-        Ok(())
+        json
     }
 }
 
@@ -293,15 +295,14 @@ pub fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn read_dev_stat_bytes(dev: &str, stat_name: &str) -> u64 {
+fn read_dev_stat_bytes(dev: &str, stat_name: &str) -> Option<u64> {
     if dev.is_empty() || dev.contains('/') || dev.contains("..") {
-        return 0;
+        return None;
     }
     let path = format!("/sys/class/net/{dev}/statistics/{stat_name}");
     fs::read_to_string(&path)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 fn escape_json(s: &str) -> String {
@@ -325,6 +326,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_sample_preserves_baseline_and_elapsed_time() {
+        let mut rate = Rate::default();
+        let mut old = 0u64;
+        let mut peak = 0;
+        for (second, sample) in [
+            Some(1_000_000u64),
+            None,
+            Some(1_002_000),
+            Some(1_003_000),
+            Some(100),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = sample.unwrap_or_default();
+            if second > 0 {
+                peak = peak.max(bytes.saturating_sub(old));
+            }
+            old = bytes;
+            let actual = rate.sample(sample, Duration::from_secs(second as u64));
+            assert_eq!(actual, [0, 0, 1000, 1000, 0][second]);
+        }
+        assert_eq!(peak, 1_002_000);
+        println!("W3 gap peak: {peak} -> 1000 B/s");
+    }
+
+    #[test]
+    fn compact_snapshot_keeps_last_good_counters_and_marks_partial_reads() {
+        let mut cfg=crate::config::parse_config_str("enabled=1\nmode=weighted\nsticky_timeout_s=0\nwan a mwtest0 1 10 1000 none - 2000 1000 3 2 -\nwan b mwtest1 1 20 1001 tcp 192.0.2.1 2000 1000 3 2 -").unwrap();
+        let mut runtime = [
+            WanRuntimeState::new(LinkState::Up),
+            WanRuntimeState::new(LinkState::Down),
+        ];
+        runtime[1].probe_failed = true;
+        let mut exporter = StatsExporter::new();
+        let global = GlobalCounters {
+            total_bytes: 3000,
+            ..Default::default()
+        };
+        let wan = |bytes| {
+            Some(WanCounters {
+                bytes,
+                ..Default::default()
+            })
+        };
+        exporter.render(
+            "br-lan",
+            &cfg,
+            &runtime,
+            &[],
+            (Some(global), &[wan(1000), wan(2000)]),
+        );
+        let json = exporter.render("br-lan", &cfg, &runtime, &[], (None, &[None, wan(2400)]));
+        let (header, rows) = json.split_once("\"wans\":[").unwrap();
+        assert!(header.contains("\"enabled\":true,\"mode\":\"weighted\""));
+        assert!(header.contains("\"sticky_timeout_s\":0,"));
+        assert!(header.contains("\"total_bytes\":3000,\"total_bps\":0"));
+        assert!(header.contains("\"stats_valid\":false,\"healthy_wans\":1,\"configured_wans\":2"));
+        assert!(rows.contains("\"name\":\"a\",\"dev\":\"mwtest0\",\"enabled\":true,\"up\":true"));
+        assert!(rows.contains("\"bytes\":1000,\"bps\":0"));
+        assert!(rows.contains("\"bytes\":2400,"));
+        assert!(rows.contains("\"reason\":\"probe_spawn_failed\""));
+        cfg.wans[0].name = "replacement".into();
+        let replaced = exporter.render("br-lan", &cfg, &runtime, &[], (None, &[None, wan(2500)]));
+        assert!(!replaced.contains("\"bytes\":1000,"));
+    }
+
+    #[test]
     fn stats_publication_reports_an_unusable_parent() {
         // A regular file cannot be used as a directory. This fails before any write.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/stats.json");
@@ -335,7 +404,7 @@ mod tests {
             &LoadedConfig::default(),
             &[],
             &[],
-            (&GlobalCounters::default(), &[]),
+            (Some(GlobalCounters::default()), &[]),
         );
         assert!(result.unwrap_err().contains("create stats directory"));
     }

@@ -4,7 +4,6 @@ use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
 use std::net::{Ipv4Addr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::{ProbeMode, WanConfig};
@@ -106,33 +105,7 @@ fn address(ip: Ipv4Addr, port: u16) -> libc::sockaddr_in {
     }
 }
 
-fn wait(fd: RawFd, events: i16, deadline: Instant, stop: &AtomicBool) -> Option<()> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
-    while !stop.load(Ordering::Relaxed) {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let timeout = remaining.as_millis().clamp(1, 100) as i32;
-        // SAFETY: poll has one initialized writable pollfd and the caller owns fd until return.
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
-        if ready > 0 {
-            return (pfd.revents & events != 0).then_some(());
-        }
-        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            break;
-        }
-    }
-    None
-}
-
-fn connect(
-    fd: OwnedFd,
-    addr: &libc::sockaddr_in,
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> Option<TcpStream> {
+fn connect(fd: OwnedFd, addr: &libc::sockaddr_in) -> Option<TcpStream> {
     let raw = fd.as_raw_fd();
     // SAFETY: addr is a complete AF_INET address, borrowed for the exact sockaddr_in byte count.
     let rc = unsafe {
@@ -142,17 +115,10 @@ fn connect(
             size_of_val(addr) as _,
         )
     };
-    let stream = TcpStream::from(fd);
-    if rc < 0 {
-        if io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
-            return None;
-        }
-        wait(raw, libc::POLLOUT, deadline, stop)?;
-        if stream.take_error().ok()?.is_some() {
-            return None;
-        }
+    if rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
+        return None;
     }
-    Some(stream)
+    Some(TcpStream::from(fd))
 }
 
 fn http_success(line: &[u8]) -> bool {
@@ -161,52 +127,6 @@ fn http_success(line: &[u8]) -> bool {
             line.get(9..13),
             Some([b'2' | b'3', b'0'..=b'9', b'0'..=b'9', b' ' | b'\r' | b'\n'])
         )
-}
-
-fn http_head(
-    mut stream: TcpStream,
-    request: &str,
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> Option<()> {
-    let fd = stream.as_raw_fd();
-    let mut bytes = request.as_bytes();
-    while !bytes.is_empty() {
-        wait(fd, libc::POLLOUT, deadline, stop)?;
-        match stream.write(bytes) {
-            Ok(0) => return None,
-            Ok(n) => bytes = &bytes[n..],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue
-            }
-            Err(_) => return None,
-        }
-    }
-    // The status prefix can span TCP segments. Ignore unrelated header bytes and encodings.
-    let mut prefix = [0u8; 13];
-    let mut used = 0;
-    while used < prefix.len() {
-        wait(fd, libc::POLLIN, deadline, stop)?;
-        match stream.read(&mut prefix[used..]) {
-            Ok(0) => return None,
-            Ok(n) => used += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue
-            }
-            Err(_) => return None,
-        }
-    }
-    http_success(&prefix).then_some(())
 }
 
 fn is_echo_reply(packet: &[u8], ip: Ipv4Addr, ident: u16, seq: u16) -> bool {
@@ -225,14 +145,7 @@ fn is_echo_reply(packet: &[u8], ip: Ipv4Addr, ident: u16, seq: u16) -> bool {
         && internet_checksum(reply) == 0
 }
 
-fn echo(
-    fd: RawFd,
-    ip: Ipv4Addr,
-    ident: u16,
-    seq: u16,
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> Option<()> {
+fn send_echo(fd: RawFd, ip: Ipv4Addr, ident: u16, seq: u16) -> Option<()> {
     const ICMP_FILTER: libc::c_int = 1;
     let filter_mask = !1u32; // Deliver only echo replies to this raw socket.
                              // SAFETY: The Linux ICMP_FILTER option reads exactly one initialized u32 from filter_mask.
@@ -267,69 +180,224 @@ fn echo(
             size_of_val(&addr) as _,
         )
     };
-    if sent != pkt.len() as isize {
-        return None;
-    }
-    let mut buf = [0u8; 256];
-    loop {
-        wait(fd, libc::POLLIN, deadline, stop)?;
-        // SAFETY: recv writes at most buf.len() bytes. Only the returned prefix is inspected.
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n < 0 {
-            if matches!(
-                io::Error::last_os_error().kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                continue;
-            }
-            return None;
+    (sent == pkt.len() as isize).then_some(())
+}
+
+enum Attempt {
+    Echo {
+        fd: OwnedFd,
+        ip: Ipv4Addr,
+    },
+    Tcp {
+        stream: TcpStream,
+        request: Vec<u8>,
+        written: usize,
+        prefix: [u8; 13],
+        used: usize,
+    },
+}
+
+impl Attempt {
+    fn start(wan: &WanConfig, target: &str, ident: u16, seq: u16) -> Option<Self> {
+        let (kind, protocol) = match wan.probe_mode {
+            ProbeMode::Icmp => (libc::SOCK_RAW, libc::IPPROTO_ICMP),
+            ProbeMode::Tcp | ProbeMode::Http => (libc::SOCK_STREAM, 0),
+            ProbeMode::None => return None,
+        };
+        let fd = open_socket(wan, kind, protocol)
+            .inspect_err(|e| {
+                eprintln!(
+                    "campus-mwan: cannot open or bind probe socket for {}: {e}",
+                    wan.dev
+                );
+            })
+            .ok()?;
+        if wan.probe_mode == ProbeMode::Icmp {
+            let (ip, _) = parse_ip_port(target, 0)?;
+            send_echo(fd.as_raw_fd(), ip, ident, seq)?;
+            return Some(Self::Echo { fd, ip });
         }
-        if is_echo_reply(&buf[..n as usize], ip, ident, seq) {
-            return Some(());
+        let (ip, port, request) = if wan.probe_mode == ProbeMode::Http {
+            let (ip, port, path) = parse_http_target(target)?;
+            let head = format!("HEAD {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: campus-mwan/0.1\r\nConnection: close\r\n\r\n");
+            (ip, port, head.into_bytes())
+        } else {
+            let (ip, port) = parse_ip_port(target, 80)?;
+            (ip, port, Vec::new())
+        };
+        let stream = connect(fd, &address(ip, port))?;
+        Some(Self::Tcp {
+            stream,
+            request,
+            written: 0,
+            prefix: [0; 13],
+            used: 0,
+        })
+    }
+
+    fn pollfd(&self) -> libc::pollfd {
+        let (fd, events) = match self {
+            Self::Echo { fd, .. } => (fd.as_raw_fd(), libc::POLLIN),
+            Self::Tcp {
+                stream,
+                request,
+                written,
+                ..
+            } => {
+                let reading = !request.is_empty() && *written == request.len();
+                (
+                    stream.as_raw_fd(),
+                    if reading { libc::POLLIN } else { libc::POLLOUT },
+                )
+            }
+        };
+        libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+
+    // Do only one nonblocking operation per socket so a split HTTP response
+    // or unrelated ICMP traffic never stalls another target.
+    fn advance(&mut self, ident: u16, seq: u16) -> io::Result<bool> {
+        match self {
+            Self::Echo { fd, ip } => {
+                let mut buf = [0u8; 256];
+                let raw = fd.as_raw_fd();
+                // SAFETY: recv writes at most buf.len() bytes to the live array.
+                let n = unsafe { libc::recv(raw, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(is_echo_reply(&buf[..n as usize], *ip, ident, seq))
+            }
+            Self::Tcp {
+                stream,
+                request,
+                written,
+                prefix,
+                used,
+            } => {
+                if *written == 0 {
+                    if let Some(e) = stream.take_error()? {
+                        return Err(e);
+                    }
+                    if request.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                if *written < request.len() {
+                    let n = stream.write(&request[*written..])?;
+                    if n == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                    *written += n;
+                    return Ok(false);
+                }
+                let n = stream.read(&mut prefix[*used..])?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                *used += n;
+                if *used != prefix.len() {
+                    return Ok(false);
+                }
+                if !http_success(prefix) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(true)
+            }
         }
     }
 }
 
-pub(super) fn probe(
-    wan: &WanConfig,
-    target: &str,
+pub(super) struct Round<'a> {
+    wan: &'a WanConfig,
     ident: u16,
     seq: u16,
-    stop: &AtomicBool,
-) -> Option<u32> {
-    let (kind, protocol) = match wan.probe_mode {
-        ProbeMode::Icmp => (libc::SOCK_RAW, libc::IPPROTO_ICMP),
-        ProbeMode::Tcp | ProbeMode::Http => (libc::SOCK_STREAM, 0),
-        ProbeMode::None => return Some(0),
-    };
-    let fd = open_socket(wan, kind, protocol)
-        .map_err(|e| {
-            eprintln!(
-                "campus-mwan: cannot open or bind probe socket for {}: {e}",
-                wan.dev
-            );
-        })
-        .ok()?;
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(wan.timeout_ms);
-    match wan.probe_mode {
-        ProbeMode::Icmp => {
-            let (ip, _) = parse_ip_port(target, 0)?;
-            echo(fd.as_raw_fd(), ip, ident, seq, deadline, stop)?;
+    start: Instant,
+    active: Vec<(Attempt, Instant)>,
+    polls: Vec<libc::pollfd>,
+}
+
+impl<'a> Round<'a> {
+    pub fn new(wan: &'a WanConfig, ident: u16, seq: u16, start: Instant) -> Self {
+        Self {
+            wan,
+            ident,
+            seq,
+            start,
+            active: Vec::new(),
+            polls: Vec::new(),
         }
-        ProbeMode::Tcp => {
-            let (ip, port) = parse_ip_port(target, 80)?;
-            connect(fd, &address(ip, port), deadline, stop)?;
-        }
-        ProbeMode::Http => {
-            let (ip, port, path) = parse_http_target(target)?;
-            let stream = connect(fd, &address(ip, port), deadline, stop)?;
-            let req = format!("HEAD {path} HTTP/1.1\r\nHost: {ip}:{port}\r\nUser-Agent: campus-mwan/0.1\r\nConnection: close\r\n\r\n");
-            http_head(stream, &req, deadline, stop)?;
-        }
-        ProbeMode::None => return Some(0),
     }
-    Some(start.elapsed().as_micros().max(1) as u32)
+}
+
+impl super::ProbeRound for Round<'_> {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+    fn pending(&self) -> bool {
+        !self.active.is_empty()
+    }
+    fn launch(&mut self, target: &str) {
+        let started = Instant::now();
+        if let Some(attempt) = Attempt::start(self.wan, target, self.ident, self.seq) {
+            // Bound descriptors even for a hand-written, oversized target list.
+            // Keep the rotating primary and retire the oldest alternate first.
+            const MAX_ACTIVE: usize = 16;
+            if self.active.len() == MAX_ACTIVE {
+                self.active.remove(1);
+            }
+            self.active.push((attempt, started));
+        }
+    }
+    fn wait(&mut self, timeout: Duration) -> Option<u32> {
+        self.polls.clear();
+        self.polls
+            .extend(self.active.iter().map(|(a, _)| a.pollfd()));
+        // SAFETY: polls owns exactly len initialized writable pollfd entries;
+        // all referenced descriptors remain live until poll returns.
+        let ready = unsafe {
+            libc::poll(
+                self.polls.as_mut_ptr(),
+                self.polls.len() as _,
+                timeout.as_millis().max(1) as i32,
+            )
+        };
+        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            self.active.clear();
+        }
+        if ready <= 0 {
+            return None;
+        }
+        let mut result = None;
+        let mut events = self.polls.iter();
+        self.active.retain_mut(|(attempt, started)| {
+            let Some(pfd) = events.next() else {
+                return false;
+            };
+            if result.is_some() || pfd.revents == 0 {
+                return true;
+            }
+            if pfd.revents & pfd.events == 0 {
+                return false;
+            }
+            match attempt.advance(self.ident, self.seq) {
+                Ok(true) => {
+                    result = Some(started.elapsed().as_micros().max(1) as u32);
+                    false
+                }
+                Ok(false) => true,
+                Err(e) => matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ),
+            }
+        });
+        result
+    }
 }
 
 #[cfg(test)]

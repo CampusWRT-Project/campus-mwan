@@ -48,6 +48,19 @@ const MD_TABS = [
 	}
 ];
 
+function validateStickyTimeout(sectionId, value) {
+	return value === '0' || (/^\d+$/.test(value) && +value >= 10 && +value <= 86400) ||
+		_('请输入 0（不限时）或 10 至 86400 秒');
+}
+
+function healthLabel(reason) {
+	return ({
+		absent: '未找到状态文件', corrupt: '状态文件损坏', stale: '状态数据已过期',
+		clock_skew: '状态时间超前', disabled: '引擎已停用', empty: '尚未配置出口',
+		unhealthy: '当前无可用出口', degraded: '部分出口不可用', healthy: '链路健康'
+	})[reason] || '无法获取状态';
+}
+
 function validateDevice(sectionId, value) {
   if (!value) return true;
   return (/^[a-zA-Z0-9_.@-]{1,15}$/.test(value) &&
@@ -305,6 +318,8 @@ return view.extend({
 		var switchMode = function(mode) {
 			var nextSticky = '';
 			if (mode === 'weighted' && curStickyMode !== 'flow' && curStickyMode !== 'none') {
+				if (!window.confirm(_('加权均衡将同时切换为五元组按流粘滞。是否继续？')))
+					return;
 				nextSticky = 'flow';
 			}
 			callSetMode(mode, nextSticky).then(function(r) {
@@ -361,16 +376,31 @@ return view.extend({
 			const wans = Array.isArray(d.wans) ? d.wans : [];
 			var rules = d.rules || {};
 
-			statusPill.className = 'cm-pill ' + (d.running ? 'ok' : 'warn');
-			statusPill.lastChild.textContent = d.running ? ('eBPF 在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+			const status = healthLabel(d.reason);
+			const age = d.age_s == null ? '' : ' · 数据年龄 ' + d.age_s + ' 秒';
+			statusPill.className = 'cm-pill ' + (d.reason === 'healthy' ? 'ok' : 'warn');
+			statusPill.lastChild.textContent = status + (d.running ? ' · ' + d.iface : '') + age;
+			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms';
+			if (!d.running) {
+				modePill.textContent = '模式: —';
+				stickyPill.textContent = '粘滞: —';
+				[kHealth, kRate, kSticky, kFailover].forEach(function(kpi) {
+					kpi.v.textContent = '—';
+					kpi.r.textContent = '';
+					kpi.s.textContent = '';
+				});
+				wanGrid.textContent = status + age;
+				return;
+			}
 			modePill.textContent = '模式: ' + modeLabel(d.mode);
 			curStickyMode = d.sticky_mode || 'dst';
-			stickyPill.textContent = '粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s === 0 ? '不限时' : (d.sticky_timeout_s || 600) + 's') + ')';
-			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
-
-			kHealth.v.textContent = (g.healthy_wans || 0) + ' / ' + (g.configured_wans || 0);
-			kHealth.r.textContent = (g.no_wan_up || 0) > 0 ? ('无可用出口 ' + fmtNum(g.no_wan_up)) : '链路健康';
-			kHealth.s.textContent = '本地/内网直通绕过 ' + fmtNum(g.bypassed_local) + ' 包';
+			const stickyOff = curStickyMode === 'none';
+			stickyPill.textContent = stickyOff ? '粘滞: 已关闭' :
+				'粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s === 0 ? '不限时' : (d.sticky_timeout_s || 600) + 's') + ')';
+			rttPill.textContent += ' · 运行 ' + fmtDuration(d.uptime_s || 0);
+			kHealth.v.textContent = g.healthy_wans + ' / ' + g.configured_wans;
+			kHealth.r.textContent = status;
+			kHealth.s.textContent = '累计无可用出口 ' + fmtNum(g.no_wan_up) + ' 包 · 本地绕过 ' + fmtNum(g.bypassed_local) + ' 包';
 
 			var hasDevStats = wans.some(function(w) { return w.dev_rx_bytes !== undefined; });
 			var totDevRx = 0, totDevTx = 0;
@@ -388,12 +418,15 @@ return view.extend({
 				kRate.s.textContent = '累计 ' + fmtBytes(g.total_bytes) + ' (' + fmtNum(g.total_pkts) + ' 包)';
 			}
 
+			if (g.stats_valid === false)
+				kRate.s.textContent = 'eBPF 计数暂不可用，保留上次累计值';
+
 			var sHit = Number(g.sticky_hits) || 0, sMiss = Number(g.sticky_misses) || 0;
 			var sTot = sHit + sMiss;
 			var sPct = sTot > 0 ? (sHit * 100 / sTot) : 0;
-			kSticky.v.textContent = sPct.toFixed(1) + '%';
-			kSticky.r.textContent = '命中 ' + fmtNum(sHit);
-			kSticky.s.textContent = '新建流 ' + fmtNum(sMiss) + ' · LRU 16K 槽位';
+			kSticky.v.textContent = stickyOff ? 'N/A' : sPct.toFixed(1) + '%';
+			kSticky.r.textContent = stickyOff ? '粘滞已关闭' : '命中 ' + fmtNum(sHit);
+			kSticky.s.textContent = stickyOff ? '' : '选路未命中 ' + fmtNum(sMiss) + ' · LRU 16K 槽位';
 
 			kFailover.v.textContent = fmtNum(g.failover_reroutes);
 			kFailover.r.textContent = '规则 ' + ((rules.client_count || 0) + (rules.lpm_count || 0)) + ' 条';
@@ -434,7 +467,12 @@ return view.extend({
 					} else {
 						metaItems.push(E('div', {}, '累计: ' + fmtBytes(w.bytes) + ' (' + ebpfShare.toFixed(0) + '%)'));
 					}
-					metaItems.push(E('div', {}, '粘滞命中: ' + fmtNum(w.sticky_hits)));
+					if (!stickyOff)
+						metaItems.push(E('div', {}, '粘滞命中: ' + fmtNum(w.sticky_hits)));
+					if (w.reason === 'probe_spawn_failed')
+						metaItems.push(E('div', {}, '探测线程启动失败，等待重试'));
+					if (w.stats_valid === false || w.rx_valid === false || w.tx_valid === false)
+						metaItems.push(E('div', {}, '部分流量计数暂不可用'));
 					metaItems.push(E('div', {}, '切入次数: ' + fmtNum(w.failover_reroutes)));
 					frag.appendChild(E('div', { 'class': 'cm-card' }, [
 						E('div', { 'class': 'cm-wan-hd' }, [
@@ -1152,7 +1190,9 @@ return view.extend({
 		o.value('src', _('按终端源 IP 粘滞'));
 		o.value('none', _('关闭粘滞'));
 		o.default = 'dst';
-		o = s.option(form.Value, 'sticky_timeout_s', _('粘滞超时时间 (秒)')); o.datatype = 'range(10,86400)'; o.default = '600';
+		o = s.option(form.Value, 'sticky_timeout_s', _('粘滞超时时间 (秒，0 表示不限时)'));
+		o.validate = validateStickyTimeout;
+		o.default = '600';
 		o = s.option(form.Flag, 'manage_routes', _('自动维护每出口独立路由表与 ip rule fwmark')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Flag, 'flush_ct_on_fail', _('出口故障时定向清理该出口失效 conntrack')); o.default = '0'; o.rmempty = false;
 		o = s.option(form.Flag, 'preserve_mark', _('尊重已有高 6 位 fwmark（外部工具已标记时不覆盖）')); o.default = '0'; o.rmempty = false;

@@ -126,12 +126,7 @@ _write_wan_entry() {
 	config_get up_count "$cfg" up_count "2"
 	config_get gw "$cfg" gateway ""
 
-	if [ -z "$gw" ]; then
-		network_get_gateway gw "$cfg" 2>/dev/null || true
-	fi
-	if [ -z "$gw" ]; then
-		gw="$(ip -4 route show dev "$dev" default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
-	fi
+	# Only explicit gateways are fixed. The daemon refreshes DHCP routes on each pass.
 	if ! _is_valid_ipv4 "$gw"; then
 		gw="-"
 	fi
@@ -280,6 +275,12 @@ mwan_generate_policy() (
 	trap - EXIT
 )
 
+_mwan_attachment() {
+	local ifindex
+	ifindex="$(cat "/sys/class/net/$1/ifindex" 2>/dev/null)" || ifindex=0
+	printf '%s %s\n' "$1" "$ifindex"
+}
+
 start_service() {
 	config_load campusmwan || return 1
 	local enabled iface
@@ -291,7 +292,7 @@ start_service() {
 	iface="$(_sanitize_iface "$iface")" || return 1
 
 	mwan_generate_policy || return 1
-	printf '%s\n' "$iface" > "${MWAN_DIR}/active_iface" || return 1
+	_mwan_attachment "$iface" > "${MWAN_DIR}/active_iface" || return 1
 
 	procd_open_instance "mwan"
 	procd_set_param command "$MWAN_BIN" \
@@ -335,17 +336,17 @@ reload_service() {
 	config_get iface main iface "br-lan"
 	iface="$(_sanitize_iface "$iface")" || return 1
 	_mwan_private_dir || return 1
+	if ! procd_running campusmwan mwan; then
+		start
+		return $?
+	fi
 	prev_iface="$(cat "${MWAN_DIR}/active_iface" 2>/dev/null || true)"
-	if [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
+	if [ "$prev_iface" != "$(_mwan_attachment "$iface")" ]; then
 		restart
 		return $?
 	fi
 	mwan_generate_policy || return 1
-	if procd_running campusmwan mwan; then
-		procd_send_signal campusmwan mwan HUP || restart
-	else
-		start
-	fi
+	procd_send_signal campusmwan mwan HUP || restart
 }
 
 service_triggers() {
