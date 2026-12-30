@@ -28,6 +28,7 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 MWAN_PID=""
 SRV_PID=""
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}"/campus-mwan-e2e.XXXXXXXX)"
+export CAMPUSWRT_OWNER_LEASE="$TMP_DIR/owner-lease.json" CAMPUSWRT_LOCK_DIR="$TMP_DIR/locks"
 export CAMPUSWRT_LOCK_DIR="$TMP_DIR/locks" CAMPUSWRT_BUDGET_FILE="$TMP_DIR/budget.json"
 wait_mwan() {
     python3 "$ROOT_DIR/scripts/wait_mwan.py" "$TMP_DIR" "$MWAN_PID" "$@" || {
@@ -257,6 +258,7 @@ def snapshot():
     stats = record("stats.json", 65536)
     assert stats["schema_version"] == 2 and stats["validity"]["topology"], stats
     assert stats["operation_id"] == receipt["operation_id"]
+    assert stats["abi_version"] == 3 and receipt["link"]["program_id"] > 0
     assert stats["local_out"]["table"] == 1000 and stats["groups"][0]["dl_Bps"] == 12500000
     assert stats["instance_id"] == receipt["instance_id"]
     assert stats["instance_start_ms"] <= stats["monotonic_ms"] <= stats["published_ms"]

@@ -56,6 +56,9 @@ pub enum Sentinel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WanConfig {
+    pub line_id: String,
+    pub requested_slot: Option<u32>,
+    pub auto_table: bool,
     pub capacity: Option<Capacity>,
     pub sentinel: Option<Sentinel>,
     pub path_epoch: u32,
@@ -97,6 +100,7 @@ pub struct LoadedConfig {
     pub request: Option<String>,
     pub global: GlobalConfig,
     pub manage_routes: bool,
+    pub symmetric_return: bool,
     pub flush_ct_on_fail: bool,
     pub wans: Vec<WanConfig>,
     pub lpm_rules: Vec<LpmPolicyEntry>,
@@ -109,6 +113,7 @@ impl Default for LoadedConfig {
             request: None,
             global: GlobalConfig::default(),
             manage_routes: true,
+            symmetric_return: false,
             flush_ct_on_fail: false,
             wans: Vec::new(),
             lpm_rules: Vec::new(),
@@ -208,6 +213,13 @@ fn extension(wans: &mut [WanConfig], parts: &[&str]) -> Result<(), String> {
         .position(|w| w.name == *name)
         .ok_or("unresolved WAN")?;
     match parts {
+        ["slot", _, slot] if wans[idx].requested_slot.is_none() => {
+            let slot = number(slot, 0, MAX_WANS as u32 - 1)?;
+            if wans[idx].preferred_slot().is_some_and(|s| s != slot) {
+                return Err("slot does not match routing table".into());
+            }
+            wans[idx].requested_slot = Some(slot);
+        }
         ["capacity", _, group, d, u, gd, gu]
             if identifier(group) && wans[idx].capacity.is_none() =>
         {
@@ -313,7 +325,6 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     let mut keys = HashSet::new();
     let mut cfg = LoadedConfig::default();
     let mut raw_rules: Vec<RawRule> = Vec::new();
-    let mut used_tables: HashSet<u32> = HashSet::new();
     let mut preserve_mark = false;
 
     for (line_no, raw_line) in text.lines().enumerate() {
@@ -356,6 +367,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 }
                 "family" if matches!(val, "4" | "ipv4") => {}
                 "preserve_mark" => preserve_mark = parse_bool(val)?,
+                "symmetric_return" => cfg.symmetric_return = parse_bool(val)?,
                 "manage_routes" => cfg.manage_routes = parse_bool(val)?,
                 "flush_ct_on_fail" => cfg.flush_ct_on_fail = parse_bool(val)?,
                 _ => return Err("unsupported setting or family (IPv4 only)".into()),
@@ -370,10 +382,10 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
 
         match parts[0] {
             "wan" => {
-                // wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway]
-                if !(12..=13).contains(&parts.len()) {
+                // wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway] [line_id=<id>]
+                if !(12..=14).contains(&parts.len()) {
                     return Err(format!(
-                        "line {}: wan directive expects 12 or 13 fields, got {}",
+                        "line {}: wan directive expects 12 to 14 fields, got {}",
                         line_no + 1,
                         parts.len()
                     ));
@@ -401,9 +413,14 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 }
                 let weight = number(parts[3], 1, 100)?;
                 let metric = number(parts[4], 0, u32::MAX)?;
-                let table_id = number(parts[5], 100, 65000)?;
-                if !valid_table_id(table_id) || !used_tables.insert(table_id) {
-                    return Err("reserved or duplicate table ID".into());
+                let auto_table = parts[5] == "auto";
+                let table_id = if auto_table {
+                    1000 + slot
+                } else {
+                    number(parts[5], 100, 65000)?
+                };
+                if !valid_table_id(table_id) {
+                    return Err("reserved table ID".into());
                 }
                 let probe_mode = ProbeMode::parse(parts[6])?;
                 let targets: Vec<String> = if parts[7] == "-" {
@@ -429,12 +446,25 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 let timeout_ms = number(parts[9], 100, 15_000)?;
                 let down_count = number(parts[10], 1, 20)?;
                 let up_count = number(parts[11], 1, 20)?;
+                let inline = parts.get(12).and_then(|v| v.strip_prefix("line_id="));
+                if inline.is_some() && parts.len() == 14 {
+                    return Err("duplicate line_id".into());
+                }
                 let gateway = parts
                     .get(12)
-                    .filter(|s| **s != "-")
+                    .filter(|s| **s != "-" && inline.is_none())
                     .map(|s| s.parse::<Ipv4Addr>().map_err(|_| "invalid gateway"))
                     .transpose()?;
+                let line_id = parts.get(13).map_or(inline.unwrap_or(name.as_str()), |v| {
+                    v.strip_prefix("line_id=").unwrap_or(v)
+                });
+                if !identifier(line_id) || cfg.wans.iter().any(|w| w.line_id == line_id) {
+                    return Err("invalid or duplicate line_id".into());
+                }
                 cfg.wans.push(WanConfig {
+                    line_id: line_id.to_owned(),
+                    requested_slot: None,
+                    auto_table,
                     capacity: None,
                     sentinel: None,
                     path_epoch: 0,
@@ -457,7 +487,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     up_count,
                 });
             }
-            "service" | "capacity" => extension(&mut cfg.wans, &parts)?,
+            "slot" | "service" | "capacity" => extension(&mut cfg.wans, &parts)?,
             "lpm" | "cidr" | "client" => {
                 // lpm <cidr> <pin|mode> <target> [fallback]
                 // client <ipv4> <pin|mode> <target> [fallback]
@@ -477,6 +507,16 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
         }
     }
 
+    if cfg.symmetric_return
+        && (!cfg.manage_routes
+            || cfg
+                .wans
+                .iter()
+                .any(|w| w.dev == "lo" || cfg.wans.iter().filter(|p| p.dev == w.dev).count() != 1))
+    {
+        return Err("symmetric_return requires unique managed WAN devices".into());
+    }
+    validate_bindings(&cfg.wans)?;
     cfg.global.wan_count = cfg.wans.len() as u32;
     cfg.global.flags = if preserve_mark {
         CFG_FLAG_PRESERVE_MARK
@@ -517,6 +557,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                     )
                 })?;
                 PolicyRule {
+                    policy_id: 0,
                     action: RULE_ACTION_PIN,
                     wan_idx,
                     mode: 0,
@@ -524,6 +565,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 }
             }
             "mode" => PolicyRule {
+                policy_id: 0,
                 action: RULE_ACTION_MODE,
                 wan_idx: 0,
                 mode: parse_mode(&rr.target)?,
@@ -579,197 +621,52 @@ pub fn load_config_file(path: &Path) -> Result<LoadedConfig, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn parses_full_policy_config_and_resolves_wan_names() {
-        let sample = r#"
-# Campus-MWAN test policy
-enabled=1
-mode=weighted
-sticky_mode=flow
-sticky_timeout_s=300
-lan_ip=192.168.100.1
-lan_mask=255.255.255.0
-preserve_mark=1
-manage_routes=1
-flush_ct_on_fail=1
-
-lpm 10.88.5.7/16 pin wan2 0
-client 192.168.100.55 mode lowest_rtt
-
-wan wan1 eth1 3 10 1000 tcp 223.5.5.5:53,119.29.29.29:53 1500 800 3 2 10.0.1.1
-wan wan2 eth2 1 20 1001 icmp 114.114.114.114 2000 1000 2 2 -
-"#;
-        let cfg = parse_config_str(sample).expect("parse should succeed");
-        assert_eq!(cfg.global.enabled, 1);
-        assert_eq!(cfg.global.default_mode, MODE_WEIGHTED);
-        assert_eq!(cfg.global.sticky_mode, STICKY_FLOW);
-        assert_eq!(cfg.global.sticky_timeout_s, 300);
-        assert_eq!(
-            cfg.global.lan_ip_host,
-            u32::from(Ipv4Addr::new(192, 168, 100, 1))
-        );
-        assert_eq!(
-            cfg.global.lan_mask_host,
-            u32::from(Ipv4Addr::new(255, 255, 255, 0))
-        );
-        assert_eq!(cfg.global.flags, CFG_FLAG_PRESERVE_MARK);
-        assert_eq!(cfg.global.wan_count, 2);
-        assert!(cfg.manage_routes);
-        assert!(cfg.flush_ct_on_fail);
-
-        assert_eq!(cfg.wans[0].name, "wan1");
-        assert_eq!(cfg.wans[0].fwmark, 0x0400_0000);
-        assert_eq!(cfg.wans[0].gateway, Some(Ipv4Addr::new(10, 0, 1, 1)));
-        assert_eq!(cfg.wans[0].targets.len(), 2);
-
-        assert_eq!(cfg.wans[1].name, "wan2");
-        assert_eq!(cfg.wans[1].fwmark, 0x0800_0000);
-        assert_eq!(cfg.wans[1].gateway, None);
-        assert_eq!(cfg.wans[1].probe_mode, ProbeMode::Icmp);
-
-        // Two-pass rule resolution works even when rules appear before wan definitions
-        assert_eq!(cfg.lpm_rules.len(), 1);
-        assert_eq!(cfg.lpm_rules[0].cidr_str, "10.88.0.0/16");
-        assert_eq!(cfg.lpm_rules[0].rule.action, RULE_ACTION_PIN);
-        assert_eq!(cfg.lpm_rules[0].rule.wan_idx, 1);
-        assert_eq!(cfg.lpm_rules[0].rule.fallback, 0);
-
-        assert_eq!(cfg.client_rules.len(), 1);
-        assert_eq!(cfg.client_rules[0].rule.action, RULE_ACTION_MODE);
-        assert_eq!(cfg.client_rules[0].rule.mode, MODE_LOWEST_RTT);
-    }
-
-    #[test]
-    fn rejects_invalid_cidrs_silently_and_enforces_max_wans() {
-        assert_eq!(parse_cidr_host("192.168.1.1/33"), None);
-        assert_eq!(parse_cidr_host("not-an-ip/24"), None);
-        assert_eq!(
-            parse_cidr_host("203.0.113.99"),
-            Some((u32::from(Ipv4Addr::new(203, 0, 113, 99)), 32))
-        );
-
-        let mut text = String::new();
-        for i in 0..=MAX_WANS {
-            text.push_str(&format!(
-                "wan w{i} eth{i} 1 10 {} none - 1000 500 3 2 -\n",
-                1000 + i
-            ));
+// Explicit slots take priority. For legacy policies check implicit table
+// reservations in declaration order before consulting the boot journal.
+fn validate_bindings(wans: &[WanConfig]) -> Result<(), String> {
+    let mut tables = HashSet::new();
+    let mut slots = HashSet::new();
+    for w in wans
+        .iter()
+        .filter(|w| w.requested_slot.is_some())
+        .chain(wans.iter().filter(|w| w.requested_slot.is_none()))
+    {
+        let slot = if w.auto_table && w.requested_slot.is_none() {
+            (0..MAX_WANS as u32).find(|s| !slots.contains(s))
+        } else {
+            w.preferred_slot()
+        };
+        if slot.is_some_and(|s| !slots.insert(s)) {
+            return Err("duplicate slot assignment".into());
         }
-        assert!(parse_config_str(&text)
-            .unwrap_err()
-            .starts_with("budget_exceeded"));
-    }
-
-    #[test]
-    fn rejects_conflicting_table_ids_across_multiple_wans() {
-        let sample = "\
-enabled=1
-mode=weighted
-sticky_mode=flow
-wan wan1 eth1 1 10 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
-wan wan2 eth2 1 20 1001 tcp 223.5.5.5:53 2000 1000 3 2 -
-wan wan3 eth3 1 30 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
-wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
-";
-        assert!(parse_config_str(sample).unwrap_err().contains("duplicate"));
-    }
-
-    #[test]
-    fn rejects_reserved_tables_and_invalid_devices() {
-        for table in [99, 253, 254, 255, 1240, 1241, 65001] {
-            assert!(
-                parse_config_str(&format!("wan w eth1 1 10 {table} none - 1000 500 3 2 -"))
-                    .is_err()
-            );
-        }
-        for dev in ["all", "default", ".", "-test", "bad/name", "bad\0name"] {
-            assert!(
-                parse_config_str(&format!("wan w {dev} 1 10 1000 none - 1000 500 3 2 -")).is_err()
-            );
+        if !w.auto_table && !tables.insert(w.table_id) {
+            return Err("duplicate table ID".into());
         }
     }
+    Ok(())
+}
 
-    #[test]
-    fn rejects_missing_pins_and_overflow_and_rebinds_names_on_reorder() {
-        let primary = "wan primary eth1 1 10 1000 none - 1000 500 3 2 -\n";
-        let backup = "wan backup pppoe-2 1 20 1001 none - 1000 500 3 2 -\n";
-        let pin = "client 192.0.2.1 pin backup 0\n";
-        assert!(parse_config_str(&format!("{primary}{pin}"))
-            .unwrap_err()
-            .contains("backup"));
-        for (first, second, slot) in [(primary, backup, 1), (backup, primary, 0)] {
-            let cfg = parse_config_str(&format!("{pin}{first}{second}")).unwrap();
-            assert_eq!(cfg.client_rules[0].rule.wan_idx, slot);
-            assert_eq!(cfg.client_rules[0].rule.fallback, 0);
-        }
-        for (rule, limit) in [(pin, 256), ("lpm 10.0.0.0/8 pin backup 0\n", 1024)] {
-            let mut full = backup.to_owned();
-            for i in 0..limit {
-                full.push_str(&format!(
-                    "{} 10.0.{}.{} pin backup 0\n",
-                    if limit == 256 { "client" } else { "lpm" },
-                    i / 256,
-                    i % 256
-                ));
-            }
-            assert!(parse_config_str(&full).is_ok());
-            assert!(parse_config_str(&format!("{full}{rule}"))
-                .unwrap_err()
-                .contains("maximum"));
-        }
+impl WanConfig {
+    pub fn preferred_slot(&self) -> Option<u32> {
+        self.requested_slot.or_else(|| {
+            self.table_id
+                .checked_sub(1000)
+                .filter(|&s| !self.auto_table && s < MAX_WANS as u32)
+        })
     }
 
-    #[test]
-    fn preserves_http_queries_and_rejects_alias_conflicts() {
-        let sample = "wan uplink eth0 1 10 1000 http http://192.0.2.1/check?a=1 1000 500 3 2 -\n\
-                      wan backup uplink 1 20 1001 none - 1000 500 3 2 -\n\
-                      client 192.0.2.3 pin uplink";
-        assert!(parse_config_str(sample).is_err());
-        let cfg = parse_config_str(&sample.replace("backup uplink", "backup eth2")).unwrap();
-        assert_eq!(cfg.wans[0].targets[0], "http://192.0.2.1/check?a=1");
-        assert_eq!(cfg.client_rules[0].rule.wan_idx, 0);
-        assert!(parse_config_str(&sample.replace("wan backup", "wan uplink")).is_err());
-    }
-
-    #[test]
-    fn strict_policy_rejections() {
-        let base = "wan p eth1 1 10 1000 none - 2000 1000 3 2 -\n";
-        for bad in [
-            "mode=typo",
-            "sticky_mode=bad",
-            "enabled=2",
-            "family=dual",
-            "client 2001:db8::1 pin p 0",
-            "client 10.0.0.1 mode typo",
-            "client 10.0.0.1 pin missing 0",
-            "lpm 10.0.1.1/24 pin p\nlpm 10.0.1.2/24 pin p",
-            "wan y eth2 1 1 1000 none - 2000 1000 3 2",
-        ] {
-            assert!(parse_config_str(&format!("{base}{bad}")).is_err(), "{bad}");
-        }
-        for invalid in ["abc", "0", "101", "-1", "4294967296"] {
-            assert!(parse_config_str(&base.replace(" 1 10", &format!(" {invalid} 10"))).is_err());
-        }
-    }
-
-    #[test]
-    fn service_and_capacity_require_complete_consistent_metadata() {
-        let base = "wan a eth1 1 10 1000 http 192.0.2.1,192.0.2.2 1000 500 3 2\nwan b eth2 1 20 1001 none - 1000 500 3 2\n";
-        let plan = format!(
-            "{base}capacity a shared 12500000 2500000 12500000 2500000\nservice a 200:alive\n"
-        );
-        assert!(parse_config_str(&plan).is_ok());
-        for invalid in [
-            "capacity b shared 6250000 1250000 999 2500000",
-            "capacity b group 0 1 1 1",
-            "service b 204",
-            "service a 302",
-        ] {
-            assert!(parse_config_str(&format!("{plan}{invalid}")).is_err());
-        }
-        assert!(parse_config_str(&plan.replace("192.0.2.2", "192.0.2.1")).is_err());
+    pub fn probe_addresses(&self) -> std::collections::BTreeSet<Ipv4Addr> {
+        self.targets
+            .iter()
+            .filter_map(|t| {
+                t.trim_start_matches("http://")
+                    .split([':', '/'])
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect()
     }
 }

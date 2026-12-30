@@ -4,11 +4,15 @@ use std::net::Ipv4Addr;
 
 use crate::config::{is_safe_iface_name, LoadedConfig, WanConfig};
 use crate::prober::LinkState;
+use crate::receipt::ReadbackError;
 
 mod command;
 #[cfg(test)]
 mod guard_tests;
+mod lease;
 mod lock;
+mod nft;
+mod withdrawal;
 pub use lock::RouteLock;
 mod offload;
 mod preflight;
@@ -49,6 +53,8 @@ struct ManagedSlot {
 pub struct RouteManager {
     journal: preflight::Journal,
     offloads: offload::Paths,
+    protection: withdrawal::Protection,
+    local_verified: Option<serde_json::Value>,
     installed_suppress: bool,
     retiring: BTreeSet<(u32, u32)>,
     rule_snapshot: Option<Rules>,
@@ -69,6 +75,8 @@ impl RouteManager {
         Self {
             journal: preflight::Journal::default(),
             offloads: offload::Paths::default(),
+            protection: Default::default(),
+            local_verified: None,
             installed_suppress: false,
             retiring: BTreeSet::new(),
             rule_snapshot: None,
@@ -77,21 +85,45 @@ impl RouteManager {
         }
     }
 
-    pub fn resolve(&self, cfg: &mut LoadedConfig, old: &[WanConfig], generation: u32) {
+    pub fn resolve(
+        &self,
+        cfg: &mut LoadedConfig,
+        old: &[WanConfig],
+        generation: u32,
+    ) -> Result<(), String> {
         for w in &mut cfg.wans {
-            w.ifindex = ifindex(&w.dev);
-            w.resolved = Some((self.source(w), self.resolved_gateway(w)));
-            w.path_epoch = old
-                .iter()
-                .find(|p| {
-                    p.name == w.name
-                        && p.dev == w.dev
-                        && p.table_id == w.table_id
-                        && p.resolved == w.resolved
-                        && p.ifindex == w.ifindex
-                })
-                .map_or(generation, |p| p.path_epoch);
+            let previous = old.iter().find(|p| p.line_id == w.line_id).unwrap_or(w);
+            let index = ifindex(&w.dev);
+            let resolved = Some((self.source(w), self.resolved_gateway(w).or(w.gateway)));
+            let epoch = if previous.path_epoch == 0 {
+                generation
+            } else if previous.dev == w.dev
+                && previous.table_id == w.table_id
+                && previous.resolved == resolved
+                && previous.ifindex == index
+            {
+                previous.path_epoch
+            } else {
+                previous
+                    .path_epoch
+                    .checked_add(1)
+                    .ok_or("path epoch exhausted")?
+            };
+            w.path_epoch = epoch;
+            w.ifindex = index;
+            w.resolved = resolved;
         }
+        Ok(())
+    }
+
+    pub fn local_verified(&self) -> Option<&serde_json::Value> {
+        let record = self.local_verified.as_ref()?;
+        let slot = record["slot"].as_u64()? as u32;
+        let live = self.managed_slots.get(&slot)?;
+        (live.ready
+            && !self.protection.down(slot)
+            && ifindex(&live.dev).is_some_and(|i| record["ifindex"] == i))
+        .then_some(record)
     }
 
     pub fn source(&self, wan: &WanConfig) -> Option<Ipv4Addr> {
@@ -129,48 +161,83 @@ impl RouteManager {
         _lock: &RouteLock,
         cfg: &LoadedConfig,
         health: &[LinkState],
-    ) -> Result<(), String> {
-        if !cfg.manage_routes {
-            return Err("external routing lacks attestation".into());
+    ) -> Result<(), ReadbackError> {
+        if !cfg.manage_routes || health.len() != cfg.wans.len() {
+            return Err(ReadbackError(
+                "routes",
+                "incomplete managed WAN plan".into(),
+            ));
         }
         if self.local_out_table != pick_local_out_table(&cfg.wans, health, &self.managed_slots) {
-            return Err("local selection mismatch".into());
+            return Err(ReadbackError(
+                "local_out",
+                "local selection mismatch".into(),
+            ));
         }
-        let snap = Snapshot::read()?;
-        self.journal.verify(cfg, &snap)?;
+        self.protection
+            .verify()
+            .map_err(|e| ReadbackError("guard", e))?;
+        let route_error = |e| ReadbackError("routes", e);
+        let snap = Snapshot::read().map_err(route_error)?;
         let rules = parse_rules(&snap.rules);
         if !rules.contains(&Rule::Suppress) {
-            return Err("missing suppression".into());
+            return Err(ReadbackError("rules", "missing suppression".into()));
         }
-        for w in &cfg.wans {
-            let src = self.source(w).ok_or("missing WAN source")?;
+        for (w, state) in cfg.wans.iter().zip(health) {
+            let src = self
+                .source(w)
+                .ok_or_else(|| route_error("missing WAN source".into()))?;
             let gw = self.resolved_gateway(w);
             let table = w.table_id;
+            if !rules.contains(&Rule::Mark(w.slot, table))
+                || !rules.contains(&Rule::Source(w.slot, table, src))
+            {
+                return Err(ReadbackError("rules", "missing WAN rule".into()));
+            }
+            let live_index = ifindex(&w.dev);
             if !self.has_route(w)
                 || snap.interface(&w.dev).and_then(|i| i.ip) != Some(src)
-                || ifindex(&w.dev).is_none()
-                || ifindex(&w.dev) != w.ifindex
-                || !rules.contains(&Rule::Mark(w.slot, table))
-                || !rules.contains(&Rule::Source(w.slot, table, src))
+                || w.resolved != Some((Some(src), gw))
+                || live_index.is_none()
+                || live_index != w.ifindex
                 || !snap.owned_routes(table).contains(&Route::Unreachable)
-                || !snap.owned_routes(table).contains(&Route::Default(
-                    w.dev.clone(),
-                    gw,
-                    gw.and(Some(src)),
-                ))
             {
-                return Err("incomplete route readback".into());
+                return Err(route_error("incomplete route readback".into()));
             }
-            self.lookup(w, &["mark", &w.fwmark.to_string()])?;
-            self.lookup(w, &["from", &src.to_string()])?;
+            if state.is_up() == self.protection.down(w.slot) {
+                return Err(ReadbackError("guard", "WAN protection mismatch".into()));
+            }
+            let defaults = snap
+                .owned_routes(table)
+                .iter()
+                .filter(|r| matches!(r, Route::Default(..)))
+                .count();
+            if self.protection.down(w.slot) {
+                if defaults != 0 {
+                    return Err(route_error("withdrawn WAN has a default".into()));
+                }
+                continue;
+            }
+            if !snap.owned_routes(table).contains(&Route::Default(
+                w.dev.clone(),
+                gw,
+                gw.and(Some(src)),
+            )) {
+                return Err(route_error("missing default".into()));
+            }
+            self.lookup(w, &["mark", &w.fwmark.to_string()])
+                .map_err(route_error)?;
+            self.lookup(w, &["from", &src.to_string()])
+                .map_err(route_error)?;
             if self.local_out_table == Some(table) {
                 if !rules.contains(&Rule::Local(table)) {
-                    return Err("local rule missing".into());
+                    return Err(ReadbackError("local_out", "local rule missing".into()));
                 }
-                self.lookup(w, &[])?;
+                self.lookup(w, &[])
+                    .map_err(|e| ReadbackError("local_out", e))?;
             }
         }
-        Ok(())
+        self.journal.verify(cfg, &snap).map_err(route_error)
     }
 
     pub fn resolved_gateway(&self, wan: &WanConfig) -> Option<Ipv4Addr> {
@@ -312,7 +379,10 @@ impl RouteManager {
             let ip = iface.and_then(|i| i.ip);
             let observed = snapshot.owned_routes(wan.table_id);
             let mut routes = vec![Route::Unreachable];
-            if let Some(iface) = iface {
+            let withdrawn = self.protection.down(wan.slot);
+            if withdrawn {
+                routes.extend(withdrawal::probe_routes(wan, gw, ip));
+            } else if let Some(iface) = iface {
                 for (net, bits) in &iface.networks {
                     routes.push(Route::Connected(
                         format!("{net}/{bits}"),
@@ -322,7 +392,7 @@ impl RouteManager {
                 }
             }
             let resolved = gw.is_some() || is_p2p_dev(&wan.dev);
-            if resolved {
+            if resolved && !withdrawn {
                 routes.push(Route::Default(wan.dev.clone(), gw, gw.and(ip)));
             }
             let mut applied = true;
@@ -395,6 +465,7 @@ impl RouteManager {
         cfg: &LoadedConfig,
         runtime_up: &[LinkState],
     ) -> bool {
+        self.local_verified = None;
         if !cfg.manage_routes {
             return true;
         }
@@ -415,14 +486,28 @@ impl RouteManager {
             true
         });
         self.journal = journal;
-        result
-            && Snapshot::read().is_ok_and(|s| self.journal.verify(cfg, &s).is_ok())
-            && self.local_out_table.is_none_or(|target| {
-                cfg.wans
-                    .iter()
-                    .find(|w| w.table_id == target)
-                    .is_some_and(|w| self.lookup(w, &[]).is_ok())
-            })
+        if !result || !Snapshot::read().is_ok_and(|s| self.journal.verify(cfg, &s).is_ok()) {
+            return false;
+        }
+        let Some(target) = self.local_out_table else {
+            return true;
+        };
+        let Some(w) = cfg.wans.iter().find(|w| w.table_id == target) else {
+            return false;
+        };
+        if self.lookup(w, &[]).is_err() || w.ifindex.is_none() || ifindex(&w.dev) != w.ifindex {
+            return false;
+        }
+        if direct_uplink(&w.dev)
+            && cfg.wans.iter().filter(|p| p.ifindex == w.ifindex).count() == 1
+            && w.resolved == Some((self.source(w), self.resolved_gateway(w)))
+        {
+            self.local_verified = Some(
+                serde_json::json!({"slot":w.slot,"table":target,"ifindex":w.ifindex,
+                "source":self.source(w),"gateway":self.resolved_gateway(w),"path_epoch":w.path_epoch}),
+            );
+        }
+        true
     }
 
     fn sync_local(
@@ -464,6 +549,9 @@ impl RouteManager {
             eprintln!("campus-mwan: route cleanup incomplete");
         } else {
             self.offloads.shutdown(lock);
+            if let Err(e) = self.protection.cleanup() {
+                eprintln!("campus-mwan: nft cleanup: {e}");
+            }
         }
     }
 }
@@ -475,7 +563,7 @@ pub fn ifindex(dev: &str) -> Option<u32> {
     (idx != 0).then_some(idx)
 }
 
-pub fn classic_ingress(dev: &str, id: u32) -> bool {
+pub fn classic_ingress(dev: &str, id: u32, priority: u16, handle: u32) -> bool {
     let Ok(out) = command::bounded_output(
         std::process::Command::new("tc").args(["filter", "show", "dev", dev, "ingress"]),
     ) else {
@@ -485,8 +573,55 @@ pub fn classic_ingress(dev: &str, id: u32) -> bool {
         && out.stderr.is_empty()
         && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
             line.split_whitespace().any(|w| w == "bpf")
+                && snapshot::field(line, "pref").and_then(|v| v.parse().ok()) == Some(priority)
+                && snapshot::field(line, "handle")
+                    .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                    == Some(handle)
                 && snapshot::field(line, "id").and_then(|s| s.parse().ok()) == Some(id)
         })
+}
+
+// A WireGuard interface may have an arbitrary name. Inspect the kernel
+// link kind as well as reserved tunnel prefixes before exporting local_out.
+fn direct_uplink(dev: &str) -> bool {
+    if ["wg", "tun", "tap", "utun", "singtun", "l2tp-"]
+        .iter()
+        .any(|p| dev.starts_with(p))
+    {
+        return false;
+    }
+    let Ok(out) = command::bounded_output(
+        std::process::Command::new("ip").args(["-j", "-d", "link", "show", "dev", dev]),
+    ) else {
+        return false;
+    };
+    if !out.status.success() || !out.stderr.is_empty() {
+        return false;
+    }
+    let Ok(links) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) else {
+        return false;
+    };
+    let [entry] = links.as_slice() else {
+        return false;
+    };
+    entry["ifname"] == dev
+        && !matches!(
+            entry["linkinfo"]["info_kind"].as_str(),
+            Some(
+                "wireguard"
+                    | "tun"
+                    | "gre"
+                    | "gretap"
+                    | "ip6gre"
+                    | "ipip"
+                    | "sit"
+                    | "vti"
+                    | "vti6"
+                    | "vxlan"
+                    | "geneve"
+                    | "ip6tnl"
+            )
+        )
 }
 
 pub fn is_p2p_dev(dev: &str) -> bool {

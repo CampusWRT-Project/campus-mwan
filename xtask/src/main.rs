@@ -14,13 +14,23 @@ fn build_ebpf(profile: Profile) -> Result<(), String> {
         .ok_or("xtask manifest has no parent directory")?;
     let ebpf_dir = root.join("mwan-ebpf");
     let toolchain = env::var("EBPF_TOOLCHAIN").unwrap_or_else(|_| "nightly-2025-12-01".to_string());
+    if toolchain != "nightly-2025-12-01" {
+        return Err("unqualified eBPF toolchain".into());
+    }
+    let target = match env::var_os("CARGO_TARGET_DIR") {
+        Some(path) if !path.is_empty() => std::path::absolute(path).map_err(|e| e.to_string())?,
+        Some(_) => return Err("empty CARGO_TARGET_DIR".into()),
+        None => ebpf_dir.join("target"),
+    };
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&ebpf_dir)
-        .env("CARGO_TARGET_DIR", ebpf_dir.join("target"))
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env("RUSTFLAGS", "-C target-cpu=v3")
         .args([
             &format!("+{toolchain}"),
             "build",
+            "--locked",
             "--target=bpfel-unknown-none",
             "-Z",
             "build-std=core",
@@ -33,7 +43,7 @@ fn build_ebpf(profile: Profile) -> Result<(), String> {
         return Err(format!("mwan-ebpf build exited with {st}"));
     }
     if profile == Profile::Release {
-        let built = ebpf_dir.join("target/bpfel-unknown-none/release/mwan-ebpf");
+        let built = target.join("bpfel-unknown-none/release/mwan-ebpf");
         let openwrt_dir = root.join("openwrt/campus-mwan/files");
         let dest = openwrt_dir.join("mwan-ebpf");
         std::fs::copy(&built, &dest)

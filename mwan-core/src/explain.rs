@@ -79,8 +79,15 @@ fn election(
         g.default_mode
     };
     let pin = (rule.action == RULE_ACTION_PIN).then_some(rule.wan_idx);
-    let pinned =
-        pin.filter(|i| rule.fallback == 0 || rt.get(*i as usize).is_some_and(|r| r.state.is_up()));
+    let pinned = pin.filter(|i| {
+        rule.fallback == 0
+            || cfg
+                .wans
+                .iter()
+                .position(|w| w.slot == *i)
+                .and_then(|n| rt.get(n))
+                .is_some_and(|r| r.state.is_up())
+    });
     let ports = matches!(q.protocol, 6 | 17) && !q.fragment.unwrap_or(false) && q.sport.is_some();
     let mut h = src ^ 0x9e37_79b9;
     if g.sticky_mode != STICKY_SRC {
@@ -103,7 +110,7 @@ fn election(
             MODE_LOWEST_RTT => sched.best_lowest_rtt.try_into().ok(),
             _ => sched.best_failover.try_into().ok(),
         })
-        .and_then(|i| cfg.wans.get(i as usize));
+        .and_then(|i| cfg.wans.iter().find(|w| w.slot == i));
     Ok(
         json!({"basis":"synthetic_miss","gen":generation,"rule_id":if client.is_some(){"client"}else if prefix.is_some(){"lpm"}else{"global"},
         "matched_prefix":prefix.filter(|_|client.is_none()).map(|p|&p.cidr_str),"mode":mode_name(mode),"pin":pin,"fallback":pin.map(|_|rule.fallback!=0),

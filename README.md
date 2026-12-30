@@ -9,8 +9,8 @@ LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
                   │
                   ├─ 1. Bypass local / router / LAN-to-LAN / multicast traffic
                   ├─ 2. CLIENT_POLICY (HashMap<src_ipv4, PolicyRule>) — per-client pin/mode override
-                  ├─ 3. POLICY_LPM    (LpmTrie<dst_cidr, PolicyRule>) — destination CIDR routing
-                  ├─ 4. STICKY_FLOW   (LruHashMap<hash, StickyEntry>, 16K slots) — session stickiness
+                  ├─ 3. DST_POLICY    (LpmTrie<dst_cidr, PolicyRule>) — destination CIDR routing
+                  ├─ 4. STICKY_FLOW   (LruHashMap<Affinity4, StickyEntry>, 16K slots) — session stickiness
                   ├─ 5. WAN_TABLE     (Array<WanState>, up to 24 WANs) — Failover / Weighted / Lowest-RTT
                   └─ 6. Stamp skb->mark high 6 bits (0xFC00_0000), return TCX_NEXT / TC_ACT_UNSPEC (-1)
                                           │
@@ -52,7 +52,7 @@ This preserves full conntrack/NAT compatibility, clean coexistence with other `c
 * **LPM CIDR & Per-Client Overrides**: kernel `BPF_MAP_TYPE_LPM_TRIE` for destination subnets (e.g., campus intranet, VPN endpoints) and `HashMap` for per-client LAN IP pinning or mode overrides, with configurable `fallback`.
 * **Multi-Protocol Health Prober (`mwan-core`)**: per-WAN lightweight threads using **both** `SO_BINDTODEVICE` and `SO_MARK` supporting `tcp`, `icmp`, and `http` probes, configurable hysteresis (`down_count` / `up_count`), 20-sample sliding-window packet loss, and EWMA RTT updates to `WAN_TABLE`.
 * **Automatic Route & Rule Management**: manages per-WAN routing tables (`table 1000..1023`), `ip rule pref 900 lookup main suppress_prefixlength 0`, `ip rule pref 1000..1023 fwmark`, loose `rp_filter=2` on WAN devices, and clean teardown on exit.
-* **In-place hot reload (`SIGHUP`)**: updates `GLOBAL_CFG`, `WAN_TABLE`, `CLIENT_POLICY`, and `POLICY_LPM` in-place without detaching the eBPF program.
+* **Hot reload (`SIGHUP`)** publishes the same banked policy as health updates, without detaching the ingress program.
 * **OpenWrt & LuCI Integration**: flat UCI config (`/etc/config/campusmwan`), `procd` init script, zero-fork `ucode` rpcd telemetry backend, and live LuCI dashboard.
 
 ## Building
@@ -61,11 +61,11 @@ This preserves full conntrack/NAT compatibility, clean coexistence with other `c
 
 Run the workspace on Linux or in WSL.
 The Aya loader and socket probes require Linux APIs.
-The OpenWrt package includes a prebuilt ELF with the ABI v2 map layouts.
+The OpenWrt package pairs its daemon with a digest-pinned ABI v3 ELF. The loader disables kernel BTF and rejects v2 objects.
 Rebuild it only when changing the classifier or its shared map layouts.
 
 * Stable Rust toolchain (for `mwan-common`, `mwan-core`, `xtask`)
-* Rust nightly (`nightly-2025-12-01` with `rust-src`) + `bpf-linker` (for `mwan-ebpf`)
+* Rust nightly (`nightly-2025-12-01` with `rust-src`) + `bpf-linker 0.13.0` (for `mwan-ebpf`)
 
 ### Commands
 
@@ -76,7 +76,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Optional: rebuild the eBPF ELF (also copies artifact to openwrt/campus-mwan/files/mwan-ebpf)
-cargo run -p xtask -- build-ebpf --release
+cargo +stable run --locked -p xtask -- build-ebpf --release
+python3 scripts/check-elf.py openwrt/campus-mwan/files/mwan-ebpf
 
 # Build the userspace daemon
 cargo build -p mwan-core --release
@@ -85,7 +86,29 @@ cargo build -p mwan-core --release
 # iproute2, curl, Python 3, and the required bridge, macvlan and netem modules.
 sudo bash scripts/e2e-dual-wan.sh
 sudo bash scripts/e2e-4wan-macvlan.sh
+# Optional positional argument points to the old v2 ELF for the rejection check.
+sudo python3 scripts/e2e-abi-v3.py
 ```
+
+### Policy publication and affinity
+
+`POLICY_SELECTOR[0]` is an RCU-replaced hash value with a high 32-bit
+generation and low 32-bit bank number. The sole writer checks the inactive
+bank's reader count before changing it. It verifies both exact rule key sets,
+all 24 WAN entries, the schedule and global config before one selector swap.
+Generation or policy ID exhaustion stops publication. A reader increments its
+bank reference and rechecks the selector before using that bank. A delayed
+reader therefore cannot resume against a recycled bank with the same number.
+The final generation check precedes sticky replacement and mark writes. A
+second mismatch increments `selector_mismatches` and continues the TC chain
+with no decision committed. Counters and the 16,384-entry LRU remain shared.
+
+The placement hash only chooses a schedule bucket. Cache identity is the
+20-byte normalized IPv4 key, including the effective policy ID. The 24-byte
+value also binds the slot to a path epoch. Changing weight or RTT retains
+affinity. Gateway, source, table, device or ifindex replacement advances the
+epoch. Changing rule selection or mode renews policy IDs. A down WAN cannot
+satisfy a cache hit.
 
 ## Standalone Linux Usage
 
@@ -101,10 +124,11 @@ lan_ip=192.168.100.1
 lan_mask=255.255.255.0
 preserve_mark=0
 manage_routes=1
+symmetric_return=0
 flush_ct_on_fail=0
 
-# wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway]
-wan wan1 eth1 3 10 1000 tcp 223.5.5.5:443,1.12.12.12:443 2000 1000 3 2 -
+# wan <name> <dev> <weight> <metric> <table_id> <probe_mode> <targets_csv> <interval_ms> <timeout_ms> <down_count> <up_count> [gateway] [line_id=<id>]
+wan wan1 eth1 3 10 1000 tcp 223.5.5.5:443,1.12.12.12:443 2000 1000 3 2 - line_id=fiber
 wan wan2 eth2 1 20 1001 tcp 223.5.5.5:443,1.12.12.12:443 2000 1000 3 2 -
 
 # Optional rules
@@ -113,7 +137,16 @@ client 192.168.100.50 mode lowest_rtt
 ```
 
 Use a unique name for each WAN and dedicate a separate routing table to it.
-The default IDs are 1000–1023.
+UCI `line_id` defaults to the WAN section name. The private boot-local
+`line-slots.json` beside the stats file preserves IDs, slots and epochs
+across reorder and daemon restart. Removed IDs keep their slot reserved for
+the boot. A duplicate or 25th binding is rejected. With `auto` as the table
+field, the ID follows the bound slot, starting at 1000.
+Set UCI `option slot '1'` or add `slot wan2 1` after the corresponding WAN
+directive to reserve a slot from 0 through 23. A table in the 1000–1023
+range implies the matching slot even without a boot journal. Conflicting
+reservations are rejected. Gaps stay disabled in the classifier and do
+not count against the active line budget.
 Custom IDs must be in 100–65000, excluding Linux tables 253–255 and
 CampusGuard tables 1240 and 1241. Both Guard IDs stay reserved on an empty host.
 Duplicate IDs, conflicting names, unknown modes and ambiguous pins are errors.
@@ -135,7 +168,22 @@ Each routing transaction holds `/var/lock/campuswrt-owner.lock` and then
 cleanup. A two-second shared deadline bounds contention. A `lock_busy` receipt
 is retryable, retains the applied generation and reports `ready: false`.
 The private `writer.lock` only serializes daemon instances. Tests may override
-`CAMPUSWRT_LOCK_DIR` and `CAMPUSWRT_BUDGET_FILE`.
+`CAMPUSWRT_LOCK_DIR`, `CAMPUSWRT_BUDGET_FILE` and `CAMPUSWRT_OWNER_LEASE`.
+
+With no lease the daemon can start standalone. When present,
+`/tmp/campuswrt/owner-lease.json` must grant `mwan` the current boot in
+`active` or `activating` phase. The daemon checks under the owner lock,
+including on refresh and shutdown. Unreadable, invalid, stale, withdrawn or
+foreign grants block writes. The lease generation appears in receipts and
+stats. The one-second hook check also compares the live TCX link and program
+IDs or classic filter handle, priority and program ID with the LAN ifindex.
+Repair leaves shared clsact and peer filters in place.
+
+Set `symmetric_return=1` for managed, distinct WAN interfaces. The private
+`inet campusmwan_sym` table captures the WAN scalar before DNAT for new
+zone-0 IPv4 connections arriving on a WAN. Only tracked replies from LAN or
+local output restore that scalar. The two low 26-bit fields stay independent.
+Use the correct LAN address and mask to exclude hairpin sources.
 
 Probe targets are comma-separated IPv4 addresses with optional ports.
 HTTP targets may include `http://` and a path.
@@ -182,8 +230,20 @@ sudo kill -HUP "$MWAN_PID"
 Run `mwan-core --check-policy --config PATH` before applying a change.
 Init waits for a matching request in the root-private `receipt.json`. A failed
 or pending operation retains the previous applied generation. External routing
-remains unverified. In ABI v2, a health change alone cannot prove strict-path
-withdrawal.
+remains unverified. Every four seconds the daemon renews an applied receipt
+after checking the grant, routes, rules, local lookup, firewall protection,
+classifier attachment, selector, schedule and active maps. Failure revokes
+readiness. Consumers reject proof aged ten seconds or more. Run
+`python3 scripts/e2e-abi-v3.py --sparse` as root with the built daemon to
+exercise slot recovery, live renewal, suspended expiry and readback failures.
+
+On a down transition the daemon verifies
+`inet campusmwan_fence` before removing the default. The table retains its
+metric-65535 unreachable guard and device-specific probe host routes.
+`withdrawal` records the software stage per slot. Recovery verifies route
+restoration before releasing the fence. The `local_out` export requires
+a matching unmarked IPv4 route lookup, source, gateway and live ifindex.
+Ambiguous or tunnel paths yield null.
 
 Global ECM invalidation stays disabled.
 On failover or an accepted reload, the daemon deletes conntrack entries by

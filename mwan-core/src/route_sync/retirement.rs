@@ -39,7 +39,7 @@ impl Retirement {
     fn new(w: &WanConfig, operation_id: &str, reason: &'static str) -> Self {
         Self {
             operation_id: operation_id.into(),
-            line_id: w.name.clone(),
+            line_id: w.line_id.clone(),
             path_epoch: w.path_epoch,
             old_ifindex: w.ifindex,
             table: w.table_id,
@@ -84,10 +84,9 @@ pub struct Retirements(BTreeMap<u32, Retirement>);
 
 impl Retirements {
     pub fn falling(&mut self, w: &WanConfig, id: &str) {
-        // ABI v2 still allows strict pins through the old default. Health
-        // readback alone does not prove a withdrawal or authorize eviction.
+        // Software withdrawal cannot attest hardware eviction.
         self.0
-            .insert(w.slot, Retirement::new(w, id, "withdrawal_unverified"));
+            .insert(w.slot, Retirement::new(w, id, "offload_unverified"));
     }
 
     pub fn removed(&mut self, old: &LoadedConfig, next: &LoadedConfig, id: &str, now: u64) {
@@ -95,7 +94,7 @@ impl Retirements {
             if next
                 .wans
                 .iter()
-                .any(|n| n.name == w.name && n.path_epoch == w.path_epoch)
+                .any(|n| n.line_id == w.line_id && n.path_epoch == w.path_epoch)
             {
                 continue;
             }
@@ -138,7 +137,7 @@ impl Retirement {
     fn unused(&self, cfg: &LoadedConfig) -> bool {
         !cfg.wans.iter().any(|w| {
             w.dev == self.dev
-                || w.name == self.line_id
+                || w.line_id == self.line_id
                 || w.table_id == self.table
                 || w.ifindex == self.old_ifindex
         })

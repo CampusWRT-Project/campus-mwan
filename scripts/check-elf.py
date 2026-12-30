@@ -1,4 +1,4 @@
-"""Verify the legacy Aya map contract without loading the packaged classifier."""
+"""Verify the ABI v3 Aya map contract without loading the packaged classifier."""
 
 import argparse
 import gzip
@@ -13,22 +13,25 @@ import subprocess
 import sys
 
 
-# Map type, key size, value size, capacity, flags. POLICY_LPM uses NO_PREALLOC.
+# Map type, key size, value size, capacity, flags (NO_PREALLOC = 1).
 MAPS = {
-    'CLIENT_POLICY': (1, 4, 16, 256, 0),
-    'GLOBAL_CFG': (2, 4, 32, 1, 0),
-    'GLOBAL_STATS': (6, 4, 72, 1, 0),
-    'POLICY_LPM': (11, 8, 16, 1024, 1),
-    'RR_CURSOR': (2, 4, 4, 1, 0),
-    'SCRATCH': (6, 4, 16, 1, 0),
-    'STICKY_FLOW': (9, 4, 16, 16384, 0),
-    'WAN_SCHED': (2, 4, 144, 1, 0),
+    'POLICY_SELECTOR': (1, 4, 8, 1, 1),
+    'BANK_READERS': (2, 4, 8, 2, 0),
+    'GLOBAL_STATS': (6, 4, 88, 1, 0),
+    'STICKY_FLOW': (9, 20, 24, 16384, 0),
     'WAN_STATS': (6, 4, 32, 24, 0),
-    'WAN_TABLE': (2, 4, 32, 24, 0),
 }
+for bank in (0, 1):
+    MAPS.update({
+        f'GLOBAL_CFG{bank}': (2, 4, 40, 1, 0),
+        f'WAN_TABLE{bank}': (2, 4, 40, 24, 0),
+        f'SCHEDULE{bank}': (2, 4, 144, 1, 0),
+        f'CLIENT_POLICY{bank}': (1, 4, 20, 256, 0),
+        f'DST_POLICY{bank}': (11, 8, 20, 1024, 1),
+    })
 
 
-TRUSTED = "d2c8a60b409010e0908b8d5ec294cf5fc1460a60eb5c3ee89b3b872e75f788eb"
+TRUSTED = "40adb0e5d70c938a87683b57ec867e3e55ef5dd0e2aa48bb9d88968dbbc1b52f"
 
 
 def check(path):
@@ -116,7 +119,7 @@ def inventory(elf, core, target):
         "version": metadata["VERSION"], "release": metadata["RELEASE"],
         "commit": run("git", "rev-parse", "HEAD"),
         "dirty": bool(run("git", "status", "--porcelain")),
-        "target": target, "endianness": "little", "ebpf_abi": 2,
+        "target": target, "endianness": "little", "ebpf_abi": 3,
         "kernel": platform.release(), "requires": ["sched_cls", "clsact", "bpf", "policy_routing"],
         "toolchain": run("rustc", "-Vv"), "files": files, "maps": MAPS,
         "storage": {"unpacked_bytes": sum(f["bytes"] for f in files),

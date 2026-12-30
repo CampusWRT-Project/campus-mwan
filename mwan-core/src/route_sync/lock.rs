@@ -53,13 +53,14 @@ impl RouteLock {
         })
     }
 
-    // No caller gets a usable transaction until the budget is checked
+    // No caller gets a usable transaction until lease and budget pass
     // with both shared locks held, including shutdown and retry paths.
     pub fn acquire(
         cfg: &super::LoadedConfig,
         op: &mut crate::receipt::Operations,
     ) -> Result<Self, &'static str> {
         let lock = Self::lock_pair()?;
+        op.check_grant(super::lease::check)?;
         crate::config::check_budget(cfg, &op.boot)?;
         Ok(lock)
     }
@@ -93,5 +94,32 @@ impl RouteLock {
             }
         }
         Err("lock_busy")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contention_on_either_lock_prevents_transaction_and_releases_owner() {
+        let dir = std::env::temp_dir().join(format!("mwan-lock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let owner = dir.join("campuswrt-owner.lock");
+        let route = dir.join("campusmwan-route.lock");
+        for path in [&owner, &route] {
+            let held = exclusive(path).unwrap();
+            assert!(
+                matches!(RouteLock::attempt(&dir), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            );
+            if path == &route {
+                drop(exclusive(&owner).unwrap());
+            }
+            drop(held);
+        }
+        drop(RouteLock::attempt(&dir).unwrap());
+        std::fs::remove_file(owner).unwrap();
+        std::fs::remove_file(route).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

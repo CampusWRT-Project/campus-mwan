@@ -111,7 +111,7 @@ _sanitize_token() {
 
 _write_wan_entry() {
 	local cfg="$1"
-	local en dev weight metric table_id probe_mode targets interval_ms timeout_ms down_count up_count gw
+	local en dev line_id slot auto_table weight metric table_id probe_mode targets interval_ms timeout_ms down_count up_count gw
 
 	MWAN_NAMES="$MWAN_NAMES $cfg"
 	_mwan_bool en "$cfg" enabled 1 || return 1
@@ -130,7 +130,19 @@ _write_wan_entry() {
 
 	config_get weight "$cfg" weight "1"
 	config_get metric "$cfg" metric "$((10 + MWAN_WAN_IDX * 10))"
-	config_get table_id "$cfg" table_id "$((1000 + MWAN_WAN_IDX))"
+	config_get line_id "$cfg" line_id "$cfg"
+	case "$line_id" in ""|*[!A-Za-z0-9._-]*) MWAN_POLICY_ERROR=1; return 1 ;; esac
+	config_get slot "$cfg" slot ""
+	case "$slot" in
+		""|[0-9]|1[0-9]|2[0-3]) ;;
+		*) MWAN_POLICY_ERROR=1; return 1 ;;
+	esac
+	config_get table_id "$cfg" table_id ""
+	auto_table=0
+	if [ -z "$table_id" ]; then
+		auto_table=1
+		table_id=$((1000 + MWAN_WAN_IDX))
+	fi
 	config_get probe_mode "$cfg" probe_mode "tcp"
 	config_get targets "$cfg" targets "223.5.5.5:443,1.12.12.12:443"
 	config_get interval_ms "$cfg" interval_ms "2000"
@@ -178,7 +190,8 @@ _write_wan_entry() {
 	name="$(_sanitize_token "$cfg")"
 	[ -n "$name" ] && [ "$name" = "$cfg" ] || { MWAN_POLICY_ERROR=1; return 1; }
 
-	printf 'wan %s %s %s %s %s %s %s %s %s %s %s %s\n' \
+	[ "$auto_table" = 0 ] || table_id=auto
+	printf 'wan %s %s %s %s %s %s %s %s %s %s %s %s line_id=%s\n' \
 		"$name" \
 		"$dev" \
 		"$weight" \
@@ -190,7 +203,10 @@ _write_wan_entry() {
 		"$timeout_ms" \
 		"$down_count" \
 		"$up_count" \
-		"$gw" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
+		"$gw" "$line_id" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
+	if [ -n "$slot" ]; then
+		printf 'slot %s %s\n' "$name" "$slot" >> "$MWAN_POLICY_TMP" || MWAN_POLICY_ERROR=1
+	fi
 
 	local service group dl ul gd gu
 	config_get service "$cfg" service_expect ""
@@ -288,7 +304,7 @@ _mwan_private_dir() {
 }
 
 mwan_generate_policy() (
-	local enabled mode sticky_mode sticky_timeout_s preserve_mark manage_routes flush_ct_on_fail
+	local enabled mode sticky_mode sticky_timeout_s preserve_mark manage_routes symmetric_return flush_ct_on_fail
 	local lan_ip lan_mask lan_subnet prefix
 
 	config_load campusmwan || return 1
@@ -297,6 +313,7 @@ mwan_generate_policy() (
 	config_get sticky_mode main sticky_mode "dst"
 	config_get sticky_timeout_s main sticky_timeout_s "600"
 	_mwan_bool preserve_mark main preserve_mark 0 || return 1
+	_mwan_bool symmetric_return main symmetric_return 0 || return 1
 	_mwan_bool manage_routes main manage_routes 1 || return 1
 	_mwan_bool flush_ct_on_fail main flush_ct_on_fail 0 || return 1
 
@@ -337,6 +354,7 @@ mwan_generate_policy() (
 		printf 'lan_ip=%s\n' "$(_sanitize_token "$lan_ip")"
 		printf 'lan_mask=%s\n' "$(_sanitize_token "$lan_mask")"
 		printf 'preserve_mark=%s\n' "$preserve_mark"
+		printf 'symmetric_return=%s\n' "$symmetric_return"
 		printf 'manage_routes=%s\n' "$manage_routes"
 		printf 'flush_ct_on_fail=%s\n' "$flush_ct_on_fail"
 	} > "$MWAN_POLICY_TMP" || return 1

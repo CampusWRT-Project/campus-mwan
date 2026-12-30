@@ -169,7 +169,7 @@ impl Snapshot {
 
     fn conflict(&self, table: u32, route: &Route) -> Option<String> {
         let (dest, metric) = match route {
-            Route::Connected(prefix, ..) => (prefix.as_str(), 0),
+            Route::Connected(prefix, ..) | Route::Probe(prefix, ..) => (prefix.as_str(), 0),
             Route::Default(..) => ("default", 0),
             Route::Unreachable => ("default", 65535),
         };
@@ -204,6 +204,7 @@ pub(super) fn read_ip(args: &[&str]) -> Result<String, String> {
 pub(super) enum Route {
     Connected(String, String, Option<Ipv4Addr>),
     Default(String, Option<Ipv4Addr>, Option<Ipv4Addr>),
+    Probe(String, String, Ipv4Addr, Option<Ipv4Addr>),
     Unreachable,
 }
 
@@ -240,7 +241,7 @@ impl Route {
             }
         }
         if (first == "default" && seen.contains("via") && seen.contains("scope"))
-            || (first != "default" && seen.contains("onlink"))
+            || (first != "default" && seen.contains("onlink") && seen.contains("scope"))
         {
             return None;
         }
@@ -264,6 +265,13 @@ impl Route {
             let gateway = field(line, "via").and_then(|s| s.parse().ok());
             return Some((table, Self::Default(dev, gateway, src)));
         }
+        if let Some(via) = field(line, "via") {
+            let ip = dest.trim_end_matches("/32").parse::<Ipv4Addr>().ok()?;
+            return Some((
+                table,
+                Self::Probe(format!("{ip}/32"), dev, via.parse().ok()?, src),
+            ));
+        }
         if !matches!(field(line, "scope"), Some("253" | "link")) || field(line, "via").is_some() {
             return None;
         }
@@ -277,7 +285,10 @@ impl Route {
 
     pub fn same_key(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Connected(a, ..), Self::Connected(b, ..)) => a == b,
+            (
+                Self::Connected(a, ..) | Self::Probe(a, ..),
+                Self::Connected(b, ..) | Self::Probe(b, ..),
+            ) => a == b,
             (Self::Default(..), Self::Default(..)) | (Self::Unreachable, Self::Unreachable) => true,
             _ => false,
         }
@@ -296,6 +307,14 @@ impl Route {
         match self {
             Self::Connected(prefix, dev, src) => {
                 args.extend([prefix.as_str(), "dev", dev, "scope", "link"]);
+                if let Some(ip) = src {
+                    source = ip.to_string();
+                    args.extend(["src", &source]);
+                }
+            }
+            Self::Probe(prefix, dev, gw, src) => {
+                via = gw.to_string();
+                args.extend([prefix.as_str(), "via", &via, "dev", dev, "onlink"]);
                 if let Some(ip) = src {
                     source = ip.to_string();
                     args.extend(["src", &source]);

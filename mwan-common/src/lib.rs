@@ -2,7 +2,7 @@
 
 pub const MAX_WANS: usize = 24;
 pub const WEIGHT_TABLE_LEN: usize = 128;
-pub const MWAN_EBPF_ABI_VERSION: u32 = 2;
+pub const MWAN_EBPF_ABI_VERSION: u32 = 3;
 
 /// High 6 bits of skb->mark reserved for policy routing (slots 0..23 -> 0x0400_0000 .. 0x6000_0000).
 /// Strictly orthogonal to ua2f-rs (0x000f_ffff) and campus-qos media mark (0x0100_0000).
@@ -20,7 +20,7 @@ pub const STICKY_FLOW: u32 = 1; // 5-tuple (proto, src_ip, dst_ip, sport, dport)
 pub const STICKY_DST: u32 = 2; // (src_ip, dst_ip)
 pub const STICKY_SRC: u32 = 3; // (src_ip)
 
-/// Policy rule actions for `CLIENT_POLICY` and `POLICY_LPM`.
+/// Policy rule actions for `CLIENT_POLICY` and `DST_POLICY`.
 pub const RULE_ACTION_DEFAULT: u32 = 0;
 pub const RULE_ACTION_PIN: u32 = 1;
 pub const RULE_ACTION_MODE: u32 = 2;
@@ -54,9 +54,11 @@ pub struct GlobalConfig {
     pub lan_ip_host: u32,
     /// Router LAN IPv4 netmask in host byte order (e.g. 255.255.255.0 -> 0xFFFFFF00).
     pub lan_mask_host: u32,
-    /// Number of configured WAN slots (0..=MAX_WANS).
+    /// One past the highest assigned slot. Removed lines leave disabled holes.
     pub wan_count: u32,
     pub flags: u32,
+    pub policy_id: u32,
+    pub generation: u32,
 }
 
 impl Default for GlobalConfig {
@@ -70,12 +72,14 @@ impl Default for GlobalConfig {
             lan_mask_host: 0,
             wan_count: 0,
             flags: 0,
+            policy_id: 0,
+            generation: 0,
         }
     }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WanState {
     pub enabled: u32,
     /// 1 = health probe UP, 0 = DOWN.
@@ -90,7 +94,9 @@ pub struct WanState {
     pub fwmark: u32,
     /// Linux routing table ID (e.g. 1000 for slot 0).
     pub table_id: u32,
-    pub pad: u32,
+    pub path_epoch: u32,
+    pub accept_new: u32,
+    pub retain_existing: u32,
 }
 
 #[repr(C)]
@@ -130,14 +136,49 @@ pub struct PolicyRule {
     pub mode: u32,
     /// 1 = fall back to global selection if pinned WAN is down; 0 = strict pin (keep mark).
     pub fallback: u32,
+    pub policy_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Affinity4 {
+    pub src: u32,
+    pub dst: u32,
+    pub sport: u16,
+    pub dport: u16,
+    pub proto: u8,
+    pub mode: u8,
+    pub family: u8,
+    pub valid: u8,
+    pub policy_id: u32,
+}
+
+impl Affinity4 {
+    #[inline(always)]
+    pub fn normalized(mut self, mode: u32, policy_id: u32) -> Self {
+        self.policy_id = policy_id;
+        self.mode = mode as u8;
+        if mode == STICKY_SRC {
+            self.dst = 0;
+        }
+        if mode == STICKY_SRC || mode == STICKY_DST {
+            self.proto = 0;
+            self.sport = 0;
+            self.dport = 0;
+            self.valid = 1;
+        }
+        self
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StickyEntry {
     pub last_seen_ns: u64,
-    pub wan_idx: u32,
-    pub fwmark: u32,
+    pub slot: u32,
+    pub path_epoch: u32,
+    pub policy_id: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -161,14 +202,16 @@ pub struct GlobalCounters {
     pub sticky_misses: u64,
     pub failover_reroutes: u64,
     pub no_wan_up: u64,
+    pub selector_mismatches: u64,
+    pub sticky_write_errors: u64,
 }
 
 #[cfg(feature = "user")]
-// SAFETY: repr(C) with eight u32 configuration words,
+// SAFETY: repr(C) with ten u32 configuration words,
 // no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
-// SAFETY: repr(C) with eight u32 words including the explicit pad,
+// SAFETY: repr(C) with ten u32 words,
 // no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for WanState {}
 #[cfg(feature = "user")]
@@ -176,11 +219,11 @@ unsafe impl aya::Pod for WanState {}
 // no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for WanSchedule {}
 #[cfg(feature = "user")]
-// SAFETY: repr(C) with four u32 rule fields,
+// SAFETY: repr(C) with five u32 rule fields,
 // no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for PolicyRule {}
 #[cfg(feature = "user")]
-// SAFETY: repr(C) with one u64 followed by two u32 fields,
+// SAFETY: repr(C) with one u64 followed by four u32 fields,
 // no implicit padding or invalid bit patterns.
 unsafe impl aya::Pod for StickyEntry {}
 #[cfg(feature = "user")]
@@ -495,21 +538,62 @@ mod tests {
             rtt_us,
             fwmark: wan_slot_mark(slot),
             table_id: 1000 + slot,
-            pad: 0,
+            path_epoch: 1,
+            accept_new: up,
+            retain_existing: up,
         }
     }
 
     #[test]
-    fn map_layouts_match_abi_v2() {
+    fn map_layouts_match_abi_v3() {
         use core::mem::size_of;
-        assert_eq!(MWAN_EBPF_ABI_VERSION, 2);
-        assert_eq!(size_of::<GlobalConfig>(), 32);
-        assert_eq!(size_of::<WanState>(), 32);
+        assert_eq!(MWAN_EBPF_ABI_VERSION, 3);
+        assert_eq!(size_of::<GlobalConfig>(), 40);
+        assert_eq!(size_of::<WanState>(), 40);
         assert_eq!(size_of::<WanSchedule>(), 144);
-        assert_eq!(size_of::<PolicyRule>(), 16);
-        assert_eq!(size_of::<StickyEntry>(), 16);
+        assert_eq!(size_of::<PolicyRule>(), 20);
+        assert_eq!(size_of::<Affinity4>(), 20);
+        assert_eq!(core::mem::offset_of!(Affinity4, policy_id), 16);
+        assert_eq!(core::mem::offset_of!(StickyEntry, slot), 8);
+        assert_eq!(core::mem::offset_of!(StickyEntry, path_epoch), 12);
+        assert_eq!(core::mem::offset_of!(StickyEntry, policy_id), 16);
+        assert_eq!(core::mem::offset_of!(WanState, path_epoch), 28);
+        assert_eq!(size_of::<StickyEntry>(), 24);
         assert_eq!(size_of::<WanCounters>(), 32);
-        assert_eq!(size_of::<GlobalCounters>(), 72);
+        assert_eq!(size_of::<GlobalCounters>(), 88);
+    }
+
+    #[test]
+    fn exact_affinity_zeroes_only_unused_dimensions() {
+        let packet = Affinity4 {
+            src: 1,
+            dst: 2,
+            sport: 123,
+            dport: 456,
+            proto: 17,
+            mode: 0,
+            family: 4,
+            valid: 1,
+            policy_id: 0,
+        };
+        for (mode, dst, sport, dport, proto) in [
+            (STICKY_SRC, 0, 0, 0, 0),
+            (STICKY_DST, 2, 0, 0, 0),
+            (STICKY_FLOW, 2, 123, 456, 17),
+        ] {
+            let k = packet.normalized(mode, 7);
+            assert_eq!(
+                (k.src, k.dst, k.sport, k.dport, k.proto),
+                (1, dst, sport, dport, proto)
+            );
+            assert_eq!(
+                (k.mode, k.family, k.valid, k.policy_id),
+                (mode as u8, 4, 1, 7)
+            );
+        }
+        let fragment = Affinity4 { valid: 0, ..packet };
+        assert_eq!(fragment.normalized(STICKY_FLOW, 7).valid, 0);
+        assert_eq!(fragment.normalized(STICKY_SRC, 7).valid, 1);
     }
 
     #[test]

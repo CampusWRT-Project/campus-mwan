@@ -192,18 +192,18 @@ impl StatsExporter {
         self.previous = Some((generation, sample));
         let raw = self.render(iface, cfg, runtime, &gateways, (global, wans));
         let mut value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let verified = op.active().is_some()
+        let verified = op.revision().is_some()
             && !op.pending
             && self.degraded_reason.is_none()
             && cfg.manage_routes;
         let mut groups = BTreeMap::new();
-        let mut local = Value::Null;
+        let local = obs.routes.local_verified().filter(|_| verified);
         let mut distinct = BTreeSet::new();
         let mut complete = verified && !cfg.wans.is_empty();
         for (i, w) in cfg.wans.iter().enumerate() {
             let row = &mut value["wans"][i];
             let rt = &runtime[i];
-            let route = obs.routes.has_route(w)
+            let route = obs.routes.active(w)
                 && w.ifindex.is_some()
                 && w.ifindex == crate::route_sync::ifindex(&w.dev);
             let admitted = verified && route && rt.state.is_up();
@@ -216,10 +216,7 @@ impl StatsExporter {
             }
             complete &= c.is_some() && route && distinct.insert((w.ifindex, gateways[i]));
             let source = obs.routes.source(w);
-            if verified && route && obs.routes.local_table() == Some(w.table_id) {
-                local = json!({"slot":w.slot,"table":w.table_id,"ifindex":w.ifindex,"source":source,"gateway":gateways[i],"path_epoch":w.path_epoch});
-            }
-            let info = json!({"line_id":w.name,"ifindex":w.ifindex,"path_epoch":w.path_epoch,"source":source,"route_ready":route,
+            let info = json!({"line_id":w.line_id,"withdrawal":obs.routes.withdrawal(w.slot),"ifindex":w.ifindex,"path_epoch":w.path_epoch,"source":source,"route_ready":route,
                 "link":if route{rt.link}else{"no_route"},"service":if route{rt.service}else{"no_route"},"quality":"unscored","cancelled_alternates":rt.cancelled,
                 "accept_new":admitted,"retain_existing":admitted,"maturity":if admitted{"mature"}else{"unknown"},
                 "group_id":c.map(|c|&c.group),"dl_Bps":c.map(|c|c.down),"ul_Bps":c.map(|c|c.up),
@@ -245,6 +242,8 @@ impl StatsExporter {
                 "sticky_misses",
                 "failover_reroutes",
                 "no_wan_up",
+                "selector_mismatches",
+                "sticky_write_errors",
             ],
         );
         let published = receipt::now().map_err(|e| e.to_string())?;
@@ -257,11 +256,11 @@ impl StatsExporter {
         let active = op.revision();
         let metadata = json!({"schema_version":2,"producer":"campus-mwan","role":"main","boot_id":op.boot,"instance_id":op.instance,"instance_start_ms":op.start,
             "seq":seq,"monotonic_ms":sample,"published_ms":published,"interval_ms":obs.interval,"valid_for_ms":10000,
-            "operation_id":op.active().map(|(id,_)|id),"applied_generation":active,"owner_generation":active,"topology_generation":active,"degraded":!topology,
+            "operation_id":op.active().map(|(id,_,_)|id),"applied_generation":active,"owner_generation":op.active().map(|(_,_,owner)|owner),"topology_generation":active,"degraded":!topology,
             "reason":if topology{"ok"}else{"unverified"},"coverage_state":"partial","counter_source":"mixed",
             "validity":{"links":topology,"topology":topology,"capacity":complete,"counters":false},
             "counters_u64":{"export_errors":self.errors.to_string()},"omitted":0,"health_seq":obs.health_seq,"local_out":local,
-            "withdrawal":obs.retirement.results(),"groups":groups.into_values().collect::<Vec<_>>(),
+            "withdrawal":cfg.wans.iter().map(|w|json!({"slot":w.slot,"state":obs.routes.withdrawal(w.slot)})).collect::<Vec<_>>(),"retirement":obs.retirement.results(),"groups":groups.into_values().collect::<Vec<_>>(),
             "classifier_family":"ipv4","non_initial_fragment_ports":false});
         merge(&mut value, metadata)?;
         if let Err(e) = receipt::publish(path, &value, 65536) {
@@ -358,6 +357,14 @@ impl StatsExporter {
         json.push_str(&format!("\"sticky_hits\":{},", g.sticky_hits));
         json.push_str(&format!("\"sticky_misses\":{},", g.sticky_misses));
         json.push_str(&format!("\"failover_reroutes\":{},", g.failover_reroutes));
+        json.push_str(&format!(
+            "\"selector_mismatches\":{},",
+            g.selector_mismatches
+        ));
+        json.push_str(&format!(
+            "\"sticky_write_errors\":{},",
+            g.sticky_write_errors
+        ));
         json.push_str(&format!("\"no_wan_up\":{},", g.no_wan_up));
         json.push_str(&format!("\"stats_valid\":{},", global.is_some()));
         json.push_str(&format!("\"healthy_wans\":{healthy_wans},"));
@@ -377,7 +384,7 @@ impl StatsExporter {
             }
             let rt = runtime.get(i);
             let slot = &mut self.slots[i];
-            let sample = wans.get(i).copied().flatten();
+            let sample = wans.get(wc.slot as usize).copied().flatten();
             let bps = slot.bytes.sample(sample.map(|s| s.bytes), elapsed);
             let pps = slot.packets.sample(sample.map(|s| s.pkts), elapsed);
             if let Some(value) = sample {
@@ -631,7 +638,7 @@ mod tests {
             normalized,
             include_str!("../tests/fixtures/alias-capacity.json")
         );
-        let legacy = normalized.replace("\"effective_configured_wans\":1,\"effective_healthy_wans\":1,\"degraded\":false,\"degraded_reason\":\"\",","");
+        let legacy = normalized.replace("\"abi_version\":3","\"abi_version\":2").replace("\"selector_mismatches\":0,\"sticky_write_errors\":0,","").replace("\"effective_configured_wans\":1,\"effective_healthy_wans\":1,\"degraded\":false,\"degraded_reason\":\"\",","");
         assert_eq!(legacy, include_str!("../tests/fixtures/alias-legacy.json"));
     }
 

@@ -40,7 +40,7 @@ define Package/campus-mwan
   TITLE:=Rust + Aya eBPF clsact Multi-WAN Policy Router
   URL:=https://github.com/CampusWRT-Project/campus-mwan
   DEPENDS:=$(or $(RUST_PKG_DEPENDS),$(RUST_ARCH_DEPENDS)) \
-    +kmod-sched-core +kmod-sched-bpf +ip-full +tc-full +conntrack
+    +kmod-sched-core +kmod-sched-bpf +ip-full +tc-full +nftables-json +conntrack
 endef
 
 define Package/campus-mwan/description

@@ -1,87 +1,37 @@
 #![no_std]
 #![no_main]
+#![feature(core_intrinsics)]
+#![allow(
+    internal_features,
+    reason = "BPF lacks core AtomicU64, use the pinned nightly atomic add intrinsic for reader references"
+)]
+
+mod banks;
+mod packet;
 
 use aya_ebpf::{
-    helpers::{bpf_ktime_get_ns, bpf_skb_load_bytes},
+    helpers::bpf_ktime_get_ns,
     macros::{classifier, map},
-    maps::{lpm_trie::Key, Array, HashMap, LpmTrie, LruHashMap, PerCpuArray},
+    maps::{LruHashMap, PerCpuArray},
     programs::TcContext,
 };
+use core::intrinsics::{atomic_xadd, AtomicOrdering};
 use mwan_common::{
-    ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry, WanCounters,
-    WanSchedule, WanState, CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES,
-    CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_LOWEST_RTT, MODE_WEIGHTED, MWAN_MARK_MASK,
-    RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST, STICKY_FLOW as STICKY_MODE_FLOW, STICKY_NONE,
-    STICKY_SRC, WEIGHT_TABLE_LEN,
+    wan_slot_mark, Affinity4, GlobalCounters, StickyEntry, WanCounters, WanState,
+    CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES, CFG_FLAG_PRESERVE_MARK, MAX_WANS,
+    MODE_LOWEST_RTT, MODE_WEIGHTED, MWAN_MARK_MASK, RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST,
+    STICKY_NONE, STICKY_SRC, WEIGHT_TABLE_LEN,
 };
 
-// Return TC_ACT_UNSPEC (-1) so downstream clsact classifiers on br-lan
-// (e.g. uarf-ebpf and campus-qos) continue executing regardless of attach order.
-const TC_ACT_OK: i32 = -1;
-
-const ETH_HDR_LEN: usize = 14;
-const ETH_P_IP: u16 = 0x0800;
-const IPPROTO_TCP: u8 = 6;
-const IPPROTO_UDP: u8 = 17;
-
-#[allow(dead_code, reason = "MwanScratch defines the value layout of the exported SCRATCH map")]
-#[repr(C, align(8))]
-#[derive(Clone, Copy)]
-pub struct MwanScratch {
-    pub key_buf: [u8; 16],
-}
-
+const _: () = assert!(mwan_common::MWAN_EBPF_ABI_VERSION == 3);
+// Continue the shared TCX / classic classifier chain.
+const NEXT: i32 = -1;
 #[map]
-static GLOBAL_CFG: Array<GlobalConfig> = Array::with_max_entries(1, 0);
-
-#[map]
-static WAN_TABLE: Array<WanState> = Array::with_max_entries(MAX_WANS as u32, 0);
-
-#[map]
-static WAN_SCHED: Array<WanSchedule> = Array::with_max_entries(1, 0);
-
-#[map]
-static CLIENT_POLICY: HashMap<u32, PolicyRule> = HashMap::with_max_entries(256, 0);
-
-const BPF_F_NO_PREALLOC: u32 = 1;
-
-#[map]
-static POLICY_LPM: LpmTrie<u32, PolicyRule> = LpmTrie::with_max_entries(1024, BPF_F_NO_PREALLOC);
-
-#[map]
-static STICKY_FLOW: LruHashMap<u32, StickyEntry> = LruHashMap::with_max_entries(16384, 0);
-
+static STICKY_FLOW: LruHashMap<Affinity4, StickyEntry> = LruHashMap::with_max_entries(16384, 0);
 #[map]
 static GLOBAL_STATS: PerCpuArray<GlobalCounters> = PerCpuArray::with_max_entries(1, 0);
-
 #[map]
 static WAN_STATS: PerCpuArray<WanCounters> = PerCpuArray::with_max_entries(MAX_WANS as u32, 0);
-
-#[map]
-static SCRATCH: PerCpuArray<MwanScratch> = PerCpuArray::with_max_entries(1, 0);
-
-// Global round-robin cursor across all CPUs (only incremented on new sticky flows)
-#[map]
-static RR_CURSOR: Array<u32> = Array::with_max_entries(1, 0);
-
-#[inline(always)]
-fn read_be16(buf: &[u8], off: usize) -> u16 {
-    ((buf[off] as u16) << 8) | (buf[off + 1] as u16)
-}
-
-#[inline(always)]
-fn read_be32(buf: &[u8], off: usize) -> u32 {
-    ((buf[off] as u32) << 24)
-        | ((buf[off + 1] as u32) << 16)
-        | ((buf[off + 2] as u32) << 8)
-        | (buf[off + 3] as u32)
-}
-
-#[inline(always)]
-fn is_local_or_multicast(ip_host: u32) -> bool {
-    let b0 = (ip_host >> 24) as u8;
-    b0 == 0 || b0 == 127 || b0 >= 224 || ip_host == 0xFFFF_FFFF
-}
 
 #[inline(always)]
 fn fmix32(mut h: u32) -> u32 {
@@ -93,7 +43,7 @@ fn fmix32(mut h: u32) -> u32 {
     h
 }
 
-/// Pure-register Murmur3 fmix32 sticky key hash (zero SCRATCH map lookups, zero memory ops,
+/// Pure-register Murmur3 fmix32 placement hash (
 /// full bit-0..31 avalanche even under Linux >=5.19 even-step ephemeral ports).
 #[inline(always)]
 fn compute_sticky_hash(
@@ -118,418 +68,216 @@ fn compute_sticky_hash(
     }
 }
 
-#[inline(never)]
-fn is_wan_healthy(wan_idx: u32) -> bool {
-    if wan_idx >= MAX_WANS as u32 {
-        return false;
-    }
-    match WAN_TABLE.get_ptr(wan_idx) {
-        // SAFETY: The bounded slot lookup returned a live WanState in the fixed WAN_TABLE array.
-        Some(w) => unsafe { (*w).enabled != 0 && (*w).up != 0 },
-        None => false,
-    }
+#[derive(Default)]
+struct Decision {
+    key: Affinity4,
+    entry: StickyEntry,
+    mark: u32,
+    client: bool,
+    prefix: bool,
+    hit: bool,
+    rerouted: bool,
+    bypass: bool,
+    elected: bool,
 }
 
-#[inline(never)]
-fn select_wan_from_map(mode: u32, hash: u32, wan_count: u32) -> i32 {
-    if wan_count == 0 {
-        return -1;
+#[inline(always)]
+fn available(bank: u32, slot: u32, count: u32) -> Option<WanState> {
+    if slot >= count || count > MAX_WANS as u32 {
+        return None;
     }
-    let Some(sched) = WAN_SCHED.get_ptr(0) else {
-        return -1;
-    };
-    // SAFETY: WAN_SCHED[0] exists for this invocation. Masking by 127 bounds the 128-byte ring index.
-    unsafe {
-        if mode == MODE_WEIGHTED {
-            if (*sched).weighted_valid == 0 {
-                return -1;
-            }
-            let idx = (hash as usize) & (WEIGHT_TABLE_LEN - 1);
-            let slot = (*sched).weighted_ring[idx] as u32;
-            if slot < MAX_WANS as u32 {
-                return slot as i32;
-            }
-            return -1;
+    banks::wan(bank, slot)
+        .filter(|w| w.enabled != 0 && w.up != 0 && w.fwmark == wan_slot_mark(slot))
+}
+
+#[inline(always)]
+fn choose(bank: u32, mode: u32, key: &Affinity4) -> Option<u32> {
+    let s = banks::schedule(bank)?;
+    Some(match mode {
+        MODE_WEIGHTED if s.weighted_valid != 0 => {
+            let ports = ((key.sport as u32) << 16) | key.dport as u32;
+            let hash = compute_sticky_hash(key.mode as u32, key.proto, key.src, key.dst, ports);
+            s.weighted_ring[hash as usize & (WEIGHT_TABLE_LEN - 1)] as u32
         }
-        if mode == MODE_LOWEST_RTT {
-            return (*sched).best_lowest_rtt;
-        }
-        (*sched).best_failover
-    }
+        MODE_WEIGHTED => return None,
+        MODE_LOWEST_RTT => s.best_lowest_rtt as u32,
+        _ => s.best_failover as u32,
+    })
 }
 
-#[inline(never)]
-fn lookup_lpm_rule(dst_ip_host: u32) -> PolicyRule {
-    let key = Key::new(32, ipv4_to_lpm_key(dst_ip_host));
-    match POLICY_LPM.get(&key) {
-        Some(r) => *r,
-        None => PolicyRule::default(),
-    }
-}
-
-#[allow(dead_code, reason = "Retained for the RR_CURSOR map while sticky selection uses deterministic hashing")]
-#[inline(never)]
-fn next_rr_seed(fallback_hash: u32) -> u32 {
-    if let Some(ptr) = RR_CURSOR.get_ptr_mut(0) {
-        // SAFETY: RR_CURSOR[0] is an aligned, writable array u32. Volatile access is not atomic across
-        // CPUs.
-        unsafe {
-            let cur = core::ptr::read_volatile(ptr);
-            let next = cur.wrapping_add(1);
-            core::ptr::write_volatile(ptr, next);
-            return cur;
-        }
-    }
-    fallback_hash
-}
-
-// Deterministic sticky-key hashing ensures consistent WAN selection across CPUs and
-// after LRU eviction / failover without RR cursor contention.
-#[inline(never)]
-fn sticky_lookup_or_update(
-    sticky_key: u32,
-    now: u64,
-    timeout_ns: u64,
-    mode_and_count: u64,
-) -> u64 {
-    // Packed return: low 32 bits = chosen_wan (i32 as u32), high 32 bits = flags (1=hit, 2=failover).
-    let eff_mode = (mode_and_count >> 32) as u32;
-    let wan_count = mode_and_count as u32;
-
-    if let Some(entry_ptr) = STICKY_FLOW.get_ptr_mut(&sticky_key) {
-        // SAFETY: The successful LRU lookup gives a typed value pointer for immediate scalar reads.
-        // Concurrent updates may change the pair.
-        let (last_ns, prev_wan) = unsafe { ((*entry_ptr).last_seen_ns, (*entry_ptr).wan_idx) };
-        if timeout_ns == 0 || now.saturating_sub(last_ns) <= timeout_ns {
-            if is_wan_healthy(prev_wan) {
-                // SAFETY: The intervening health check only reads WAN_TABLE. No local sticky-map
-                // mutation invalidated this value pointer.
-                unsafe {
-                    (*entry_ptr).last_seen_ns = now;
-                }
-                return (1u64 << 32) | (prev_wan as u64);
-            }
-            // Previous sticky WAN went DOWN: deterministically re-elect a healthy WAN.
-            let next_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
-            if next_wan >= 0 {
-                let fwmark = match WAN_TABLE.get_ptr(next_wan as u32) {
-                    // SAFETY: A successful WAN_TABLE lookup yields a fixed array entry containing the
-                    // selected mark.
-                    Some(w) => unsafe { (*w).fwmark },
-                    None => 0,
-                };
-                // SAFETY: The schedule and WAN lookups do not replace this sticky value. Field writes
-                // are not a transactional update.
-                unsafe {
-                    (*entry_ptr).last_seen_ns = now;
-                    (*entry_ptr).wan_idx = next_wan as u32;
-                    (*entry_ptr).fwmark = fwmark;
-                }
-            }
-            return (2u64 << 32) | ((next_wan as u32) as u64);
-        }
-    }
-
-    let chosen = select_wan_from_map(eff_mode, sticky_key, wan_count);
-    if chosen >= 0 {
-        let fwmark = match WAN_TABLE.get_ptr(chosen as u32) {
-            // SAFETY: The lookup succeeded for the chosen index in the fixed WanState array.
-            Some(w) => unsafe { (*w).fwmark },
-            None => 0,
-        };
-        let entry = StickyEntry {
-            last_seen_ns: now,
-            wan_idx: chosen as u32,
-            fwmark,
-        };
-        let _ = STICKY_FLOW.insert(&sticky_key, &entry, 0);
-    }
-    (chosen as u32) as u64
-}
-
-#[inline(never)]
-fn handle_ipv4(ctx: &TcContext) -> i32 {
-    let Some(cfg_ptr) = GLOBAL_CFG.get_ptr(0) else {
-        return TC_ACT_OK;
-    };
-    // SAFETY: GLOBAL_CFG[0] is a live array value. Copy only its integer fields without retaining a
-    // reference.
-    let (enabled, default_mode, sticky_mode, sticky_timeout_s, lan_ip, lan_mask, wan_count, flags) = unsafe {
-        (
-            (*cfg_ptr).enabled,
-            (*cfg_ptr).default_mode,
-            (*cfg_ptr).sticky_mode,
-            (*cfg_ptr).sticky_timeout_s,
-            (*cfg_ptr).lan_ip_host,
-            (*cfg_ptr).lan_mask_host,
-            (*cfg_ptr).wan_count,
-            (*cfg_ptr).flags,
-        )
-    };
-    if enabled == 0 || wan_count == 0 {
-        return TC_ACT_OK;
-    }
-
-    if (flags & CFG_FLAG_PRESERVE_MARK) != 0
-        // SAFETY: The kernel provides a live __sk_buff with a readable mark for this TC invocation.
-        && (unsafe { (*ctx.skb.skb).mark } & MWAN_MARK_MASK) != 0
+#[inline(always)]
+fn decide(sel: u64, p: &Affinity4, mark: u32, d: &mut Decision) -> Option<()> {
+    let bank = sel as u32;
+    let c = banks::config(bank)?;
+    let count = c.wan_count;
+    if c.generation != (sel >> 32) as u32 || c.enabled == 0 || count == 0 || count > MAX_WANS as u32
     {
-        return TC_ACT_OK;
+        return None;
+    }
+    let code = (mark & MWAN_MARK_MASK) >> 26;
+    if c.flags & CFG_FLAG_PRESERVE_MARK != 0
+        && code > 0
+        && code <= count
+        && banks::wan(bank, code - 1)
+            .is_some_and(|w| w.enabled != 0 && w.fwmark == (mark & MWAN_MARK_MASK))
+    {
+        return None;
+    }
+    let lan = c.lan_ip_host;
+    let mask = c.lan_mask_host;
+    if packet::is_local_or_multicast(p.src)
+        || packet::is_local_or_multicast(p.dst)
+        || (lan != 0 && (p.src == lan || p.dst == lan))
+        || (mask != 0 && ((p.src ^ p.dst) & mask == 0 || (lan != 0 && (p.src ^ lan) & mask != 0)))
+    {
+        d.bypass = true;
+        return None;
     }
 
-    let pkt_len = ctx.len() as u64;
-    let data = ctx.data();
-    let data_end = ctx.data_end();
-
-    let (eth_proto, ver_ihl, frag_flags, proto, src_ip, dst_ip, fast_ports, have_fast_ports) =
-        if data + 38 <= data_end {
-            // Zero-copy direct packet access (99.9% of linear skbs): zero helper calls, zero memcpy
-            let p = data as *const u8;
-            // SAFETY: The data_end check covers offsets 0..=37. Byte loads require no alignment and no
-            // helper moves the packet here.
-            unsafe {
-                (
-                    u16::from_be_bytes([*p.add(12), *p.add(13)]),
-                    *p.add(ETH_HDR_LEN),
-                    u16::from_be_bytes([*p.add(ETH_HDR_LEN + 6), *p.add(ETH_HDR_LEN + 7)]),
-                    *p.add(ETH_HDR_LEN + 9),
-                    u32::from_be_bytes([
-                        *p.add(ETH_HDR_LEN + 12),
-                        *p.add(ETH_HDR_LEN + 13),
-                        *p.add(ETH_HDR_LEN + 14),
-                        *p.add(ETH_HDR_LEN + 15),
-                    ]),
-                    u32::from_be_bytes([
-                        *p.add(ETH_HDR_LEN + 16),
-                        *p.add(ETH_HDR_LEN + 17),
-                        *p.add(ETH_HDR_LEN + 18),
-                        *p.add(ETH_HDR_LEN + 19),
-                    ]),
-                    u32::from_be_bytes([*p.add(34), *p.add(35), *p.add(36), *p.add(37)]),
-                    true,
-                )
+    let mut policy_id = c.policy_id;
+    let mut mode = c.default_mode;
+    let mut rule = None;
+    if c.flags & CFG_FLAG_HAS_CLIENT_RULES != 0 {
+        rule = banks::client(bank, p.src);
+        d.client = rule.is_some();
+    }
+    if rule.is_none() && c.flags & CFG_FLAG_HAS_LPM_RULES != 0 {
+        rule = banks::prefix(bank, p.dst);
+        d.prefix = rule.is_some();
+    }
+    if let Some(r) = rule {
+        policy_id = r.policy_id;
+        if r.action == RULE_ACTION_MODE {
+            mode = r.mode;
+        }
+        if r.action == RULE_ACTION_PIN && r.wan_idx < count {
+            if r.fallback == 0 || available(bank, r.wan_idx, count).is_some() {
+                d.mark = wan_slot_mark(r.wan_idx);
+                return Some(());
             }
-        } else {
-            let mut hdr = [0u8; 38];
-            let loaded_l4 = if pkt_len >= 38 {
-                // SAFETY: hdr holds 38 writable bytes. The skb helper checks packet bounds and errors
-                // exit before parsing.
-                if unsafe {
-                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 38)
-                } < 0
-                {
-                    return TC_ACT_OK;
-                }
-                true
-            } else {
-                // SAFETY: The helper checks the skb and writes at most 34 of 38 bytes. The port bytes
-                // are skipped on this path.
-                if unsafe {
-                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 34)
-                } < 0
-                {
-                    return TC_ACT_OK;
-                }
-                false
-            };
-            (
-                read_be16(&hdr, 12),
-                hdr[ETH_HDR_LEN],
-                read_be16(&hdr, ETH_HDR_LEN + 6),
-                hdr[ETH_HDR_LEN + 9],
-                read_be32(&hdr, ETH_HDR_LEN + 12),
-                read_be32(&hdr, ETH_HDR_LEN + 16),
-                if loaded_l4 { read_be32(&hdr, 34) } else { 0 },
-                loaded_l4,
-            )
-        };
-    if eth_proto != ETH_P_IP {
-        return TC_ACT_OK;
+            d.rerouted = true;
+        }
     }
-    if (ver_ihl >> 4) != 4 {
-        return TC_ACT_OK;
-    }
-    let ihl = ((ver_ihl & 0x0f) as usize) * 4;
-    if ihl < 20 || ihl > 60 {
-        return TC_ACT_OK;
-    }
-
-    let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
-
-    let Some(gs_ptr) = GLOBAL_STATS.get_ptr_mut(0) else {
-        return TC_ACT_OK;
-    };
-
-    if is_local_or_multicast(src_ip) || is_local_or_multicast(dst_ip) {
-        // SAFETY: The checked GLOBAL_STATS lookup provides this CPU's writable bypass counter
-        // throughout the classifier.
-        unsafe { (*gs_ptr).bypassed_local += 1 };
-        return TC_ACT_OK;
-    }
-    if lan_ip != 0 && (src_ip == lan_ip || dst_ip == lan_ip) {
-        // SAFETY: gs_ptr still points to the current CPU's fixed GLOBAL_STATS slot on the router-
-        // address path.
-        unsafe { (*gs_ptr).bypassed_local += 1 };
-        return TC_ACT_OK;
-    }
-    if lan_mask != 0 && (src_ip & lan_mask) == (dst_ip & lan_mask) {
-        // SAFETY: The LAN bypass uses the same checked per-CPU counter. No pointer leaves the TC
-        // invocation.
-        unsafe { (*gs_ptr).bypassed_local += 1 };
-        return TC_ACT_OK;
-    }
-    if lan_mask != 0 && lan_ip != 0 && (src_ip & lan_mask) != (lan_ip & lan_mask) {
-        // SAFETY: GLOBAL_STATS[0] is per-CPU and remains writable on this early return for non-LAN
-        // sources.
-        unsafe { (*gs_ptr).bypassed_local += 1 };
-        return TC_ACT_OK;
-    }
-
-    let sport_dport: u32 = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        if have_fast_ports && ihl == 20 {
-            fast_ports
-        } else {
-            let mut ports = [0u8; 4];
-            let l4_off = (ETH_HDR_LEN + ihl) as u32;
-            // SAFETY: ports has four writable bytes and the helper validates the variable skb offset
-            // before copying.
-            if unsafe {
-                bpf_skb_load_bytes(
-                    ctx.skb.skb as *const _,
-                    l4_off,
-                    ports.as_mut_ptr() as *mut _,
-                    4,
-                )
-            } == 0
+    d.elected = true;
+    let key = p.normalized(c.sticky_mode, policy_id);
+    if c.sticky_mode != STICKY_NONE && key.valid != 0 {
+        d.key = key;
+        // SAFETY: The monotonic clock helper takes no arguments and is available in TC.
+        let now = unsafe { bpf_ktime_get_ns() };
+        d.entry.last_seen_ns = now;
+        d.entry.policy_id = policy_id;
+        if let Some(ptr) = STICKY_FLOW.get_ptr(&key) {
+            // SAFETY: Copy the complete value on lookup, before any other map operation.
+            let prev = unsafe { *ptr };
+            let age = now.saturating_sub(prev.last_seen_ns);
+            if prev.policy_id == policy_id
+                && prev.last_seen_ns <= now
+                && (c.sticky_timeout_s == 0 || age <= c.sticky_timeout_s as u64 * 1_000_000_000)
             {
-                read_be32(&ports, 0)
-            } else {
-                0
-            }
-        }
-    } else {
-        0
-    };
-
-    let mut chosen_wan: i32 = -1;
-    let mut eff_mode = default_mode;
-    let mut sticky_flags: u32 = 0;
-
-    // 1. Per-client LAN IP policy override (skipped when no client rules configured)
-    let mut rule = PolicyRule::default();
-    if (flags & CFG_FLAG_HAS_CLIENT_RULES) != 0 {
-        if let Some(cp) = CLIENT_POLICY.get_ptr(&src_ip) {
-            // SAFETY: Copy the integer-only PolicyRule directly after a successful map lookup, before
-            // any further helper calls.
-            rule = unsafe { *cp };
-            if rule.action != 0 {
-                // SAFETY: The client lookup cannot invalidate the checked per-CPU GLOBAL_STATS slot.
-                unsafe { (*gs_ptr).client_hits += 1 };
-            }
-        }
-    }
-
-    // 2. Destination CIDR LPM policy (skipped when no LPM rules configured)
-    if rule.action == 0 && (flags & CFG_FLAG_HAS_LPM_RULES) != 0 {
-        rule = lookup_lpm_rule(dst_ip);
-        if rule.action != 0 {
-            // SAFETY: The trie lookup does not move GLOBAL_STATS[0], which belongs to this CPU.
-            unsafe { (*gs_ptr).lpm_hits += 1 };
-        }
-    }
-
-    if rule.action == RULE_ACTION_PIN {
-        if is_wan_healthy(rule.wan_idx) {
-            chosen_wan = rule.wan_idx as i32;
-        } else if rule.fallback == 0 && rule.wan_idx < MAX_WANS as u32 {
-            // Strict pin without fallback: preserve pinned WAN mark so traffic never leaks onto another WAN.
-            chosen_wan = rule.wan_idx as i32;
-        } else {
-            // SAFETY: The WAN health check leaves the current CPU's checked GLOBAL_STATS entry valid.
-            unsafe { (*gs_ptr).failover_reroutes += 1 };
-        }
-    } else if rule.action == RULE_ACTION_MODE {
-        eff_mode = rule.mode;
-    }
-
-    // 3. Sticky lookup / WAN election
-    if chosen_wan < 0 {
-        let key_mode = if sticky_mode == STICKY_NONE {
-            STICKY_MODE_FLOW
-        } else {
-            sticky_mode
-        };
-        let sticky_key = compute_sticky_hash(key_mode, proto, src_ip, dst_ip, sport_dport);
-        if sticky_mode == STICKY_NONE {
-            chosen_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
-            // SAFETY: Reading the schedule does not invalidate the writable per-CPU miss counter.
-            unsafe { (*gs_ptr).sticky_misses += 1 };
-        } else {
-            // SAFETY: The no-argument monotonic clock helper is available to TC classifiers and takes
-            // no packet pointers.
-            let now = unsafe { bpf_ktime_get_ns() };
-            let timeout_ns = (sticky_timeout_s as u64).saturating_mul(1_000_000_000);
-            let mode_and_count = ((eff_mode as u64) << 32) | (wan_count as u64);
-            let packed = sticky_lookup_or_update(sticky_key, now, timeout_ns, mode_and_count);
-            let w = (packed as u32) as i32;
-            let sf = (packed >> 32) as u32;
-            chosen_wan = w;
-            sticky_flags = sf;
-            // SAFETY: Sticky map operations leave the fixed per-CPU stats array in place. Only this
-            // CPU's counters are updated.
-            unsafe {
-                if (sf & 1) != 0 {
-                    (*gs_ptr).sticky_hits += 1;
-                } else {
-                    (*gs_ptr).sticky_misses += 1;
+                if let Some(w) = available(bank, prev.slot, count) {
+                    if w.path_epoch == prev.path_epoch && w.retain_existing != 0 {
+                        d.hit = true;
+                        d.mark = w.fwmark;
+                        d.entry.slot = prev.slot;
+                        d.entry.path_epoch = w.path_epoch;
+                        return Some(());
+                    }
                 }
-                if (sf & 2) != 0 {
-                    (*gs_ptr).failover_reroutes += 1;
-                }
+                d.rerouted = true;
             }
         }
     }
-
-    if chosen_wan < 0 || (chosen_wan as u32) >= MAX_WANS as u32 {
-        // SAFETY: The checked per-CPU array entry remains live even when no WAN was selected.
-        unsafe { (*gs_ptr).no_wan_up += 1 };
-        return TC_ACT_OK;
+    let slot = choose(bank, mode, &key)?;
+    let w = available(bank, slot, count)?;
+    if w.accept_new == 0 {
+        return None;
     }
-
-    let widx = chosen_wan as u32;
-    let fwmark = match WAN_TABLE.get_ptr(widx) {
-        // SAFETY: The slot is in range and the lookup returned its typed WAN_TABLE value.
-        Some(w) => unsafe { (*w).fwmark },
-        None => return TC_ACT_OK,
-    };
-
-    // SAFETY: TC permits reading and writing skb.mark. Both counter pointers come from successful per-
-    // CPU lookups and widx is bounded.
-    unsafe {
-        let cur_mark = (*ctx.skb.skb).mark;
-        (*ctx.skb.skb).mark = (cur_mark & !MWAN_MARK_MASK) | (fwmark & MWAN_MARK_MASK);
-        (*gs_ptr).total_pkts += 1;
-        (*gs_ptr).total_bytes += pkt_len;
-        if let Some(ws) = WAN_STATS.get_ptr_mut(widx) {
-            (*ws).pkts += 1;
-            (*ws).bytes += pkt_len;
-            if (sticky_flags & 1) != 0 {
-                (*ws).sticky_hits += 1;
-            }
-            if (sticky_flags & 2) != 0 {
-                (*ws).failover_reroutes += 1;
-            }
-        }
-    }
-
-    TC_ACT_OK
+    d.mark = w.fwmark;
+    d.entry.slot = slot;
+    d.entry.path_epoch = w.path_epoch;
+    Some(())
 }
 
-/// Attached to `br-lan` INGRESS via `clsact` (`SchedClassifier`): classifies pre-NAT LAN flows
-/// and stamps policy-routing bits (`0xFC00_0000`) onto `skb->mark`.
+#[inline(always)]
+fn commit(ctx: &TcContext, d: &Decision) {
+    let Some(ptr) = GLOBAL_STATS.get_ptr_mut(0) else {
+        return;
+    };
+    // SAFETY: Per-CPU array storage is exclusive to this non-sleeping TC invocation.
+    let g = unsafe { &mut *ptr };
+    g.bypassed_local += d.bypass as u64;
+    g.client_hits += d.client as u64;
+    g.lpm_hits += d.prefix as u64;
+    g.sticky_hits += d.hit as u64;
+    g.sticky_misses += (d.elected && !d.hit) as u64;
+    g.failover_reroutes += d.rerouted as u64;
+    if d.mark == 0 {
+        g.no_wan_up += d.elected as u64;
+        return;
+    }
+    if d.key.valid != 0 && STICKY_FLOW.insert(&d.key, &d.entry, 0).is_err() {
+        g.sticky_write_errors += 1;
+    }
+    let len = ctx.len() as u64;
+    // SAFETY: TC owns a live writable skb mark. Replace only the route scalar.
+    unsafe {
+        (*ctx.skb.skb).mark = ((*ctx.skb.skb).mark & !MWAN_MARK_MASK) | (d.mark & MWAN_MARK_MASK);
+    }
+    g.total_pkts += 1;
+    g.total_bytes += len;
+    if let Some(ws) = WAN_STATS.get_ptr_mut((d.mark >> 26).wrapping_sub(1)) {
+        // SAFETY: The per-CPU lookup verified this slot, which is never replaced.
+        unsafe {
+            (*ws).pkts += 1;
+            (*ws).bytes += len;
+            (*ws).sticky_hits += d.hit as u64;
+            (*ws).failover_reroutes += d.rerouted as u64;
+        }
+    }
+}
+
+#[inline(always)]
+fn attempt(ctx: &TcContext, p: &Affinity4) -> bool {
+    let sel = banks::selector();
+    let Some(readers) = banks::BANK_READERS.get_ptr_mut(sel as u32) else {
+        return false;
+    };
+    // SAFETY: The aligned u64 is shared only through atomic additions. A late
+    // acquisition must recheck the full generation before touching the bank.
+    unsafe {
+        atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(readers, 1);
+    }
+    let mut coherent = false;
+    if sel != 0 && banks::selector() == sel {
+        let mut d = Decision::default();
+        // SAFETY: The TC skb is live for the duration of this invocation.
+        let mark = unsafe { (*ctx.skb.skb).mark };
+        decide(sel, p, mark, &mut d);
+        if banks::selector() == sel {
+            commit(ctx, &d);
+            coherent = true;
+        }
+    }
+    // SAFETY: The fixed array entry remains valid. Balance the single acquire on all paths.
+    unsafe {
+        atomic_xadd::<u64, u64, { AtomicOrdering::SeqCst }>(readers, u64::MAX);
+    }
+    coherent
+}
+
 #[classifier]
 pub fn mwan_lan_ingress(ctx: TcContext) -> i32 {
-    handle_ipv4(&ctx)
+    if let Some(p) = packet::parse(&ctx) {
+        if !attempt(&ctx, &p) && !attempt(&ctx, &p) {
+            if let Some(g) = GLOBAL_STATS.get_ptr_mut(0) {
+                // SAFETY: Checked per-CPU storage outlives this counter update.
+                unsafe {
+                    (*g).selector_mismatches += 1;
+                }
+            }
+        }
+    }
+    NEXT
 }
 
 #[panic_handler]

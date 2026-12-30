@@ -31,6 +31,7 @@ fail() { echo "  [FAIL] $1"; FAIL=$((FAIL + 1)); }
 MWAN_PID=""
 SRV_PID=""
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}"/campus-mwan-4wan-e2e.XXXXXXXX)"
+export CAMPUSWRT_OWNER_LEASE="$TMP_DIR/owner-lease.json" CAMPUSWRT_LOCK_DIR="$TMP_DIR/locks"
 created_namespaces=()
 # Keep local test requests inside the namespace, even on hosts with a proxy.
 export NO_PROXY='*' no_proxy='*'
@@ -253,6 +254,7 @@ for ip in expected:
 st = json.load(open(sys.argv[2]))
 assert st["global"]["healthy_wans"] == 4, f"expected 4 healthy wans: {st['global']}"
 for w in st["wans"]:
+    assert w["withdrawal"] == "Active" and w["path_epoch"] > 0, w
     assert w["up"], f"wan not up: {w}"
     assert w["dev_rx_bytes"] > 100_000, f"expected >100KB real NIC RX on {w['dev']}: {w}"
     print(f"  {w['name']} ({w['dev']}): T{w['table_id']} {w['fwmark']} dev_rx={w['dev_rx_bytes']}B dev_tx={w['dev_tx_bytes']}B ebpf_bytes={w['bytes']}B")

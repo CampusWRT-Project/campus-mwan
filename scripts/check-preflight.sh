@@ -10,6 +10,7 @@ trap 'rm -rf -- "$root"' EXIT
 mkdir "$root/locks"
 mount --bind "$root/locks" /var/lock
 unset CAMPUSWRT_LOCK_DIR
+export CAMPUSWRT_OWNER_LEASE="$root/lease.json"
 export CAMPUSWRT_BUDGET_FILE="$root/budget.json"
 ip link set lo up
 for i in {1..5}; do
@@ -61,6 +62,20 @@ for name, locks in [("route", [route]), ("owner", [owner]), ("both", [owner, rou
         assert not routes, routes
         print(f"{name}: {code}, ready=false, protocol-242 routes=0, elapsed={elapsed:.2f}s")
 budget.unlink()
+lease = Path(os.environ["CAMPUSWRT_OWNER_LEASE"])
+for owner, phase in [("guard", "active"), ("mwan", "fenced"), ("none", "quiesced"),
+                     ("mwan", "preparing"), ("mwan", "rolling_back"), ("mwan", "repair_required")]:
+    lease.write_text(json.dumps(dict(schema_version=1, boot_id=boot, owner_generation=77,
+                                     owner=owner, phase=phase)))
+    res = subprocess.run(["strace", "-f", "-qq", "-e", "trace=execve,openat,bpf", "-s", "512",
+                          "-o", root/f"trace.{phase}", *cmd], capture_output=True, text=True)
+    r = json.loads((root/"receipt.json").read_bytes())
+    assert res.returncode == 1 and not r["ready"], (res, r)
+    assert r["code"] == ("owner_not_granted" if phase == "active" else "owner_fenced"), r
+    assert r["owner_generation"] == 77, r
+    assert not subprocess.check_output(["ip", "-4", "route", "show", "table", "all", "proto", "242"])
+lease.unlink()
+print("6/6 OwnerLease denials before any write, protocol-242 routes=0")
 PY
 ip -4 -N rule show | cmp - "$root/unlocked.rules"
 ip -4 -N route show table all | cmp - "$root/unlocked.routes"
