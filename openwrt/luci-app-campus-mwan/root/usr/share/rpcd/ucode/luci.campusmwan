@@ -60,6 +60,22 @@ function uint(n, max) {
 	return type(n) == 'int' && n >= 0 && n <= max;
 }
 
+// /proc/uptime floors CLOCK_BOOTTIME to 10 ms. Retry only the clock,
+// keeping the snapshot fixed and project()'s timestamp bounds strict.
+function observedMs(stamps) {
+	let now = uptimeMs(), latest = 0;
+	if (now === null) return null;
+	for (let stamp in stamps) {
+		if (type(stamp) != 'int' || stamp < 0) return now;
+		if (stamp > latest) latest = stamp;
+	}
+	if (latest > now && latest - now < 10) {
+		sleep(15);
+		now = uptimeMs();
+	}
+	return now;
+}
+
 function totals(obj) {
 	if (type(obj) != 'object')
 		return false;
@@ -176,7 +192,9 @@ function snapshot() {
 		const proc = readfile('/proc/' + instance.pid + '/stat');
 		if (!proc || int(split(replace(proc, /^.*\) /, ''), ' ')[19], 10) !== instance.start_ticks)
 			return unavailable('invalid');
-		return project(raw, boot, instance, json(readPrivate('receipt.json', 4096)), uptimeMs(), header);
+		const receipt = json(readPrivate('receipt.json', 4096));
+		const now = observedMs([header.instance_start_ms, header.monotonic_ms, header.published_ms]);
+		return project(raw, boot, instance, receipt, now, header);
 	} catch (e) {
 		return unavailable('invalid');
 	}

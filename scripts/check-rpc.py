@@ -55,6 +55,46 @@ check(legacy({ ...data, ts:101 }, 100, 100).reason == 'invalid','legacy future')
 check(methods.pin_client.call({args:{ip:'192.0.2.1',target:'w',fallback:0,family:'dual'}}).ok===false,'family');
 check(uptimeMs() > 0, 'boottime');
 print("ucode freshness, generation, counters, ACL and canary checks passed\n");
+
+const bootId = trim(readfile('/proc/sys/kernel/random/boot_id'));
+const proc = split(readfile('/proc/self/stat'), ' ');
+const instance = { ...inst, boot_id: bootId, pid: int(proc[0]), start_ticks: int(proc[21]) };
+function boundary(patch, times, reason) {
+	previous = null;
+	const doc = { ...data, boot_id: bootId, ...patch };
+	const files = {
+		'mwan_stats.json': sprintf('%J', doc),
+		'instance.json': sprintf('%J', instance),
+		'receipt.json': sprintf('%J', { ...r, boot_id: bootId })
+	};
+	const trace = [];
+	readPrivate = (name) => { push(trace, name); return files[name]; };
+	uptimeMs = () => { push(trace, 'clock'); return shift(times); };
+	global.sleep = (ms) => { push(trace, ms); };
+	const retry = length(times) == 2;
+	const result = methods.stats.call({args:{}});
+	const expected = 'mwan_stats.json,instance.json,receipt.json,clock' + (retry ? ',15,clock' : '');
+	check(join(',', trace) == expected, 'snapshot reads: ' + join(',', trace));
+	check(result.reason == reason && result.running === (reason == 'unhealthy'), sprintf('%J', result));
+	return result;
+}
+boundary({ published_ms: 100 }, [100], 'unhealthy');
+for (let lead = 1; lead < 10; lead++) {
+	const result = boundary({ published_ms: 100 + lead }, [100, 120], 'unhealthy');
+	check(result.age_ms === 20, 'observed clock after retry');
+}
+boundary({ published_ms: 109 }, [100, 100], 'invalid');
+boundary({ monotonic_ms: 101, published_ms: 110 }, [100], 'invalid');
+boundary({ published_ms: 111 }, [100], 'invalid');
+boundary({ instance_start_ms: 110 }, [100], 'invalid');
+boundary({ monotonic_ms: -1 }, [100], 'invalid');
+boundary({ published_ms: '101' }, [100], 'invalid');
+boundary({ applied_generation: 5 }, [100, 120], 'invalid');
+boundary({ valid_for_ms: 20 }, [100, 120], 'stale');
+boundary({ valid_for_ms: 20000 }, [10100], 'stale');
+boundary({}, [15100], 'stale');
+boundary({}, [15101], 'expired');
+print("ucode frozen snapshot: +1..9 ms retried once, persistent and >=10 ms leads rejected, stale/expired enforced\n");
 """
 if os.getenv("MWAN_LIVE_DIR"):
     source = source.replace("/tmp/campus-mwan", os.environ["MWAN_LIVE_DIR"])
@@ -66,6 +106,11 @@ const res=methods.explain_selection.call({args:{generation:1,family:4,src:'192.1
 if (res?.simulated_slot !== 1) die(sprintf('%J',res));
 print("ucode live summary and bounded diagnostic passed\\n");
 """
+else:
+    # Make the two input functions replaceable only in the unit-test process.
+    for name in ('readPrivate', 'uptimeMs'):
+        source = source.replace(f'function {name}(', f'let {name};\nfunction real_{name}(')
+        tests = f'{name} = real_{name};\n' + tests
 cmd = [os.getenv("UCODE", "ucode")]
 if os.getenv("UCODE_LIB"):
     cmd.extend(["-L", os.environ["UCODE_LIB"]])
