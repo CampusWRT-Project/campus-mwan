@@ -35,6 +35,13 @@ impl Table {
         if !self.expected.is_empty() {
             self.verify()?;
             nft(&["delete", "table", "inet", self.name])?;
+            let tables = nft(&["list", "tables"])?;
+            if tables
+                .lines()
+                .any(|line| line.split_whitespace().eq(["table", "inet", self.name]))
+            {
+                return Err("nft fence removal not confirmed".into());
+            }
             self.expected.clear();
         }
         Ok(())

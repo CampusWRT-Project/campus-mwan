@@ -27,24 +27,24 @@ pub(super) fn prepare_probes(
     now: Duration,
 ) -> (ProberManager, Vec<WanRuntimeState>) {
     let (old, wans, states) = previous;
+    let reuse = prober::Reuse::new(wans);
     let mut runtime: Vec<_> = cfg
         .wans
         .iter()
-        .enumerate()
-        .map(|(i, wan)| {
+        .map(|wan| {
             let state = initial_state(routes, cfg, wan);
-            if wans
-                .get(i)
-                .is_some_and(|prev| prober::same_probe(prev, wan))
-                && (states[i].state == state || (state.is_up() && prober::needs_probe(wan)))
-            {
-                return states[i].clone();
+            if let Some(i) = reuse.index(wans, wan) {
+                if states[i].state == state || (state.is_up() && prober::needs_probe(wan)) {
+                    let mut retained = states[i].clone();
+                    retained.expire(wan, Instant::now());
+                    return retained;
+                }
             }
             WanRuntimeState::new(state)
         })
         .collect();
     let initial: Vec<_> = runtime.iter().map(|rt| rt.state).collect();
-    let next = old.prepare(wans, &cfg.wans, &initial, tx, now);
+    let next = old.prepare((wans, reuse), &cfg.wans, &initial, tx, now);
     for (i, rt) in runtime.iter_mut().enumerate() {
         rt.probe_failed = next.failed(i);
         if rt.probe_failed {
@@ -62,17 +62,10 @@ pub(super) struct ReloadState {
     pub(super) request_error: Option<String>,
     pub(super) repair: Option<String>,
     pub(super) retirements: route_sync::Retirements,
-    pub(super) active_id: String,
     pub(super) health_seq: u32,
 }
 
 impl ReloadState {
-    pub(super) fn health_event(&mut self, failed: Option<&config::WanConfig>) {
-        self.health_seq = self.health_seq.saturating_add(1);
-        if let Some(w) = failed {
-            self.retirements.falling(w, &self.active_id);
-        }
-    }
     pub(super) fn request(&mut self, now: Duration) {
         self.backoff_s = 0;
         self.retry_at = Some(now);
@@ -148,13 +141,94 @@ pub(super) fn sync_local(
     routes.sync_local_out_rule(lock, cfg, &states)
 }
 
+pub(super) fn wait_health(
+    rx: &mpsc::Receiver<()>,
+    runtime: &[WanRuntimeState],
+    wans: &[config::WanConfig],
+    max_wait: Duration,
+) -> bool {
+    let deadline = runtime
+        .iter()
+        .zip(wans)
+        .filter_map(|(r, w)| r.expiry(w))
+        .min();
+    let wait = deadline.map_or(max_wait, |at| {
+        at.saturating_duration_since(Instant::now()).min(max_wait)
+    });
+    rx.recv_timeout(wait).is_ok() || deadline.is_some_and(|at| Instant::now() >= at)
+}
+
+pub(super) fn current_health(
+    runtime: &mut [WanRuntimeState],
+    wans: &[config::WanConfig],
+    now: Instant,
+) -> Vec<(bool, u32)> {
+    for (rt, w) in runtime.iter_mut().zip(wans) {
+        rt.expire(w, now);
+    }
+    health_snapshot(runtime)
+}
+
+pub(super) fn drain_health(
+    prober: &ProberManager,
+    routes: &RouteManager,
+    cfg: &config::LoadedConfig,
+    runtime: &mut [WanRuntimeState],
+    reload: &mut ReloadState,
+    operation: &str,
+) -> bool {
+    let batch = prober.drain();
+    // Classify the complete batch before folding repeats. Even a
+    // queued rise with a different RTT cannot erase a fall.
+    let falls = batch
+        .iter()
+        .filter(|u| {
+            !u.state.is_up()
+                && cfg.manage_routes
+                && cfg
+                    .wans
+                    .iter()
+                    .zip(&*runtime)
+                    .any(|(w, r)| w.slot == u.slot && r.state.is_up())
+        })
+        .fold(0u32, |mask, u| mask | 1 << u.slot);
+    let mut changed = false;
+    for upd in batch {
+        if upd.state.is_up() && falls & (1 << upd.slot) != 0 {
+            continue;
+        }
+        apply_health_update(routes, cfg, runtime, upd, &mut changed, (reload, operation));
+    }
+    changed
+}
+
+pub(super) fn commit_health(
+    prober: &ProberManager,
+    cfg: &config::LoadedConfig,
+    runtime: &mut [WanRuntimeState],
+    operation: &str,
+    publish: impl FnOnce(&[WanRuntimeState]) -> Result<(), String>,
+) -> Result<(), String> {
+    publish(runtime)?;
+    for (idx, rt) in runtime.iter_mut().enumerate() {
+        if rt.acknowledge(&cfg.wans[idx], operation) {
+            prober.acknowledge(idx);
+            eprintln!(
+                "campus-mwan: withdrawal verified slot {}",
+                cfg.wans[idx].slot
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_health_update(
     route_mgr: &RouteManager,
     cfg: &config::LoadedConfig,
     runtime: &mut [WanRuntimeState],
     upd: HealthUpdate,
     force_stats: &mut bool,
-    reload: &mut ReloadState,
+    (reload, op): (&mut ReloadState, &str),
 ) {
     let Some(idx) = cfg.wans.iter().position(|w| w.slot == upd.slot) else {
         return;
@@ -165,17 +239,29 @@ pub(super) fn apply_health_update(
         upd.state
     };
     if let Some(rt) = runtime.get_mut(idx) {
+        if rt.barrier.is_some() {
+            return;
+        }
         let was_up = rt.state.is_up();
+        if was_up && !state.is_up() && cfg.manage_routes && prober::needs_probe(&cfg.wans[idx]) {
+            // This runtime belongs to exactly one bound path. A later event
+            // in this drain cannot clear the latch, even when RTT changed.
+            rt.latch(&cfg.wans[idx], op);
+        }
         if rt.probe_failed && cfg.wans.get(idx).is_some_and(prober::needs_probe) {
             rt.probe_failed = false;
             *force_stats = true;
         }
-        reload.health_event(cfg.wans.get(idx).filter(|_| was_up && !state.is_up()));
+        reload.health_seq = reload.health_seq.saturating_add(1);
         rt.link = upd.link;
         rt.service = upd.service;
         rt.cancelled = upd.cancelled;
         rt.state = state;
-        rt.rtt_us = upd.rtt_us;
+        rt.positive = upd
+            .positive
+            .filter(|s| s.generation == upd.generation && rt.barrier.is_none());
+        rt.rtt_us = if rt.positive.is_some() { upd.rtt_us } else { 0 };
+        rt.expire(&cfg.wans[idx], Instant::now());
         rt.loss_pct = upd.loss_pct;
         if was_up != state.is_up() {
             rt.last_change = Instant::now();

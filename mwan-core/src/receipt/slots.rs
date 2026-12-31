@@ -1,6 +1,6 @@
 //! Stable boot-local identity. Removed line IDs keep a reservation so that
 //! old conntrack marks cannot silently become a different line.
-use super::{publish, read, Operations};
+use super::{publish, read, state::SLOT_LIMIT, Operations};
 use crate::config::{LoadedConfig, WanConfig};
 use mwan_common::{wan_slot_mark, MAX_WANS, RULE_ACTION_PIN};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,43 @@ impl Binding {
 
 impl Operations {
     fn bindings(&self) -> Result<Vec<Binding>, String> {
-        let value = match read(&self.path.with_file_name("line-slots.json"), 16384) {
+        Self::read_bindings(&self.path.with_file_name("line-slots.json"), &self.boot)
+    }
+
+    pub fn preview(
+        cfg: &mut LoadedConfig,
+        dir: &std::path::Path,
+        boot: &str,
+    ) -> Result<(), String> {
+        let path = dir.join("line-slots.json");
+        let bindings = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Ok(m) if m.is_file() => Self::read_bindings(&path, boot)?,
+            _ => return Err("invalid slot journal".into()),
+        };
+        let pins: Vec<_> = cfg
+            .client_rules
+            .iter()
+            .map(|r| r.rule)
+            .chain(cfg.lpm_rules.iter().map(|r| r.rule))
+            .filter(|r| r.action == RULE_ACTION_PIN)
+            .map(|r| r.wan_idx)
+            .collect();
+        Self::assign(cfg, &bindings)?;
+        let bound = cfg
+            .client_rules
+            .iter()
+            .map(|r| r.rule)
+            .chain(cfg.lpm_rules.iter().map(|r| r.rule))
+            .filter(|r| r.action == RULE_ACTION_PIN)
+            .map(|r| r.wan_idx);
+        if pins.into_iter().ne(bound) {
+            eprintln!("campus-mwan: pin declaration index remapped to boot slot");
+        }
+        Ok(())
+    }
+    fn read_bindings(path: &std::path::Path, boot: &str) -> Result<Vec<Binding>, String> {
+        let value = match read(path, SLOT_LIMIT as u64) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.to_string()),
@@ -66,7 +102,7 @@ impl Operations {
         if value["schema_version"] != 1 || !value["boot_id"].is_string() {
             return Err("invalid slot data".into());
         }
-        if value["boot_id"] != self.boot {
+        if value["boot_id"] != boot {
             return Ok(Vec::new());
         }
         let records: Vec<Binding> =
@@ -104,6 +140,9 @@ impl Operations {
             if w.auto_table {
                 w.table_id = 1000 + w.slot;
             }
+            if cfg.managed && w.table_id != 1000 + w.slot {
+                return Err("managed table must equal 1000 + slot".into());
+            }
             if !tables.insert(w.table_id) {
                 return Err("duplicate bound table".into());
             }
@@ -113,14 +152,16 @@ impl Operations {
                 b.restore(w);
             }
         }
-        for r in cfg
+        let rules = std::sync::Arc::make_mut(&mut cfg.rules);
+        for r in rules
             .client_rules
             .iter_mut()
             .map(|v| &mut v.rule)
-            .chain(cfg.lpm_rules.iter_mut().map(|v| &mut v.rule))
+            .chain(rules.lpm_rules.iter_mut().map(|v| &mut v.rule))
         {
             if r.action == RULE_ACTION_PIN {
-                r.wan_idx = remap[r.wan_idx as usize];
+                let bound = remap[r.wan_idx as usize];
+                r.wan_idx = bound;
             }
         }
         cfg.wans.sort_by_key(|w| w.slot);
@@ -146,7 +187,7 @@ impl Operations {
         publish(
             &self.path.with_file_name("line-slots.json"),
             &serde_json::json!({"schema_version":1,"boot_id":self.boot,"slots":slots}),
-            16384,
+            SLOT_LIMIT,
         )
         .map_err(|e| e.to_string())
     }
@@ -174,8 +215,8 @@ mod tests {
             let w = &mut initial.wans[0];
             assert_eq!((w.slot, w.table_id, w.fwmark), (1, 1001, 0x0800_0000));
             assert_eq!(initial.global.wan_count, 2);
-            assert_eq!(initial.client_rules[0].rule.wan_idx, 1);
-            assert_eq!(initial.lpm_rules[0].rule.wan_idx, 1);
+            assert_eq!(initial.rules.client_rules[0].rule.wan_idx, 1);
+            assert_eq!(initial.rules.lpm_rules[0].rule.wan_idx, 1);
             w.path_epoch = 7;
             let saved = [Binding::capture(w)];
             Binding::validate(&saved).unwrap();
@@ -213,5 +254,29 @@ mod tests {
         let mixed = bind(&format!("{AUTO}{custom}slot blue 0"), &[]).unwrap();
         assert_eq!(mixed.wans[0].name, "blue");
         assert_eq!(mixed.wans[1].table_id, 1001);
+    }
+
+    #[test]
+    fn all_boot_slots_reserved_and_managed_custom_table_are_refused() {
+        let records: Vec<_> = (0..MAX_WANS as u32)
+            .map(|slot| Binding {
+                slot,
+                line_id: format!("retired{slot}"),
+                path_epoch: 5,
+                dev: format!("eth{slot}"),
+                table: 1000 + slot,
+                ifindex: None,
+                resolved: None,
+            })
+            .collect();
+        assert_eq!(
+            bind(AUTO, &records).unwrap_err(),
+            "boot slot capacity exhausted"
+        );
+        let custom = BLUE.replace("1001", "1500");
+        let mut cfg = parse_config_str(&custom).unwrap();
+        cfg.managed = true;
+        assert!(Operations::assign(&mut cfg, &[]).is_err());
+        assert_eq!(bind(&custom, &[]).unwrap().wans[0].table_id, 1500);
     }
 }

@@ -1,7 +1,7 @@
 mod socket;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,8 +22,24 @@ impl LinkState {
     }
 }
 
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub collected: Instant,
+    pub generation: u32,
+    pub target: u8,
+    pub raw_us: u32,
+}
+
+pub fn freshness(w: &WanConfig) -> Duration {
+    Duration::from_millis(3 * w.interval_ms + w.timeout_ms)
+}
+
 #[derive(Clone, Debug)]
 pub struct HealthUpdate {
+    pub generation: u32,
+    pub positive: Option<Sample>,
     pub service: &'static str,
     pub cancelled: usize,
     pub link: &'static str,
@@ -58,6 +74,23 @@ impl HealthStateMachine {
             window: [true; LOSS_WINDOW_SIZE],
             window_idx: 0,
             window_len: 0,
+        }
+    }
+
+    fn begin_round(&mut self, generation: &mut u32, current: u32, positive: &mut Option<Sample>) {
+        if *generation != current {
+            *generation = current;
+            self.state = LinkState::Down;
+            self.consec_ok = 0;
+            self.ewma_rtt_us = 0;
+            *positive = None;
+        }
+    }
+
+    fn expire(&mut self, last: &mut Option<Sample>, now: Instant, age: Duration) {
+        if last.is_some_and(|s| now.saturating_duration_since(s.collected) >= age) {
+            self.ewma_rtt_us = 0;
+            *last = None;
         }
     }
 
@@ -153,7 +186,7 @@ impl Service {
 trait ProbeRound {
     fn elapsed(&self) -> Duration;
     fn pending(&self) -> bool;
-    fn launch(&mut self, target: &str);
+    fn launch(&mut self, index: usize, target: &str);
     fn wait(&mut self, timeout: Duration) -> Option<u32>;
 }
 
@@ -186,7 +219,8 @@ fn probe_wan_once(
         if launched < count {
             let next = stagger * launched as u32;
             if now >= next || !round.pending() {
-                round.launch(&wan.targets[(usize::from(seq) + launched) % count]);
+                let index = (usize::from(seq) + launched) % count;
+                round.launch(index, &wan.targets[index]);
                 launched += 1;
                 continue;
             }
@@ -236,6 +270,9 @@ pub fn needs_probe(w: &WanConfig) -> bool {
 
 pub fn same_probe(a: &WanConfig, b: &WanConfig) -> bool {
     a.slot == b.slot
+        && a.line_id == b.line_id
+        && a.ifindex == b.ifindex
+        && a.resolved == b.resolved
         && a.name == b.name
         && a.dev == b.dev
         && a.enabled == b.enabled
@@ -252,7 +289,62 @@ pub fn same_probe(a: &WanConfig, b: &WanConfig) -> bool {
         && a.up_count == b.up_count
 }
 
+pub struct Reuse([u8; mwan_common::MAX_WANS]);
+impl Reuse {
+    pub fn new(old: &[WanConfig]) -> Self {
+        let mut slots = [u8::MAX; mwan_common::MAX_WANS];
+        for (i, w) in old.iter().enumerate() {
+            slots[w.slot as usize] = i as u8;
+        }
+        Self(slots)
+    }
+    pub fn index(&self, old: &[WanConfig], w: &WanConfig) -> Option<usize> {
+        let at = usize::from(*self.0.get(w.slot as usize)?);
+        old.get(at).filter(|p| same_probe(p, w)).map(|_| at)
+    }
+}
+
+fn peak(old: &[WanConfig], new: &[WanConfig]) -> usize {
+    let reuse = Reuse::new(old);
+    let demand = |w: &WanConfig| if needs_probe(w) { w.targets.len() } else { 0 };
+    old.iter().map(demand).sum::<usize>()
+        + new
+            .iter()
+            .filter(|w| reuse.index(old, w).is_none())
+            .map(demand)
+            .sum::<usize>()
+}
+
+pub fn preflight(old: &[WanConfig], new: &[WanConfig], boot: &str) -> Result<(), String> {
+    let demand = peak(old, new);
+    if demand == 0 {
+        return Ok(());
+    }
+    let tier = crate::config::probe_limit(boot)?;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is a writable rlimit and the kernel only initializes that object.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err("probe_fd_limit_unknown".into());
+    }
+    // Initial checks run before the 15 map FDs, program and link exist.
+    // Allow the four capture endpoints during helper setup in either phase.
+    let planned = if old.is_empty() { 17 } else { 0 };
+    let used =
+        socket::nonprobe_fds().map_err(|e| format!("probe_fd_inventory: {e}"))? + planned + 4;
+    if demand > tier || (used + demand + 32) as libc::rlim_t > limit.rlim_cur {
+        return Err(format!(
+            "probe_fd_budget: used={used} peak={demand} tier={tier} reserve=32 limit={}",
+            limit.rlim_cur
+        ));
+    }
+    Ok(())
+}
+
 struct Worker {
+    launch: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     pending: Arc<Pending>,
     handle: Option<JoinHandle<()>>,
@@ -266,9 +358,18 @@ impl Worker {
         }
     }
 
+    fn pending_fall(&self) -> bool {
+        let generation = self.launch.load(Ordering::Acquire);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|u| u.generation == generation && !u.state.is_up())
+    }
     fn drain_into(&self, batch: &mut Vec<HealthUpdate>) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        batch.extend(pending.drain(..));
+        let generation = self.launch.load(Ordering::Acquire);
+        batch.extend(pending.drain(..).filter(|u| u.generation == generation));
     }
 
     fn spawn(
@@ -276,6 +377,11 @@ impl Worker {
         initial: LinkState,
         tx: &mpsc::SyncSender<()>,
     ) -> std::io::Result<Self> {
+        let launch = Arc::new(AtomicU32::new(
+            NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        ));
+        let birth = launch.load(Ordering::Relaxed);
+        let clock = Arc::clone(&launch);
         let stop = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Pending::default());
         let cancelled = Arc::clone(&stop);
@@ -287,11 +393,15 @@ impl Worker {
             .name(format!("mwan-probe-{}", wan.slot))
             .stack_size(128 * 1024)
             .spawn(move || {
+                let mut generation = birth;
+                let mut positive = None;
                 let mut sm = HealthStateMachine::new(initial, wan.down_count, wan.up_count);
                 let mut service = Service::default();
                 let mut seq = 1u16;
                 let interval = Duration::from_millis(wan.interval_ms);
                 while !cancelled.load(Ordering::Relaxed) {
+                    let current = clock.load(Ordering::Acquire);
+                    sm.begin_round(&mut generation, current, &mut positive);
                     let tick = Instant::now();
                     let mut round = socket::Round::new(&wan, ident, seq, tick);
                     let sample = probe_wan_once(&wan, seq, sm.state, &cancelled, &mut round);
@@ -299,6 +409,14 @@ impl Worker {
                         break;
                     }
                     seq = seq.wrapping_add(1);
+                    if generation != clock.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let collected = Instant::now();
+                    sm.expire(&mut positive, collected, freshness(&wan));
+                    if let Some(raw) = sample.filter(|rtt| *rtt > 0) {
+                        positive = round.positive(collected, generation, raw);
+                    }
                     let strict = wan.sentinel.is_some();
                     let connected = sample.is_some() || round.transport;
                     let cancelled_count = if sample.is_some() {
@@ -327,6 +445,8 @@ impl Worker {
                         });
                     }
                     let update = HealthUpdate {
+                        generation,
+                        positive,
                         service: observation,
                         cancelled: cancelled_count,
                         link: if connected {
@@ -341,6 +461,7 @@ impl Worker {
                         rtt_us: sm.rtt_us(),
                         loss_pct: sm.loss_pct(),
                     };
+                    drop(round);
                     if !publish(&queue, &tx, update, &cancelled) {
                         break;
                     }
@@ -353,6 +474,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            launch,
             stop,
             pending,
             handle: Some(handle),
@@ -428,7 +550,7 @@ impl ProberManager {
     // Each worker owns its own queue, so retired generations cannot send stale samples.
     pub fn prepare(
         &self,
-        old: &[WanConfig],
+        old: (&[WanConfig], Reuse),
         wans: &[WanConfig],
         initial: &[LinkState],
         tx: &mpsc::SyncSender<()>,
@@ -441,7 +563,7 @@ impl ProberManager {
 
     fn prepare_with(
         &self,
-        old: &[WanConfig],
+        (old, reuse): (&[WanConfig], Reuse),
         wans: &[WanConfig],
         initial: &[LinkState],
         now: Duration,
@@ -451,11 +573,7 @@ impl ProberManager {
             .iter()
             .enumerate()
             .map(|(i, w)| {
-                if let Some(previous) = self
-                    .slots
-                    .get(i)
-                    .filter(|_| old.get(i).is_some_and(|o| same_probe(o, w)))
-                {
+                if let Some(previous) = reuse.index(old, w).and_then(|idx| self.slots.get(idx)) {
                     return previous.clone();
                 }
                 Slot::start(w, initial[i], now, Duration::from_secs(1), &mut spawn)
@@ -464,6 +582,18 @@ impl ProberManager {
         Self { slots }
     }
 
+    pub fn pending_fall(&self, up: &[(bool, u32)]) -> bool {
+        self.slots.iter().zip(up).any(|(s, (active, _))| {
+            *active && matches!(s,Slot::Running(worker) if worker.pending_fall())
+        })
+    }
+
+    pub fn acknowledge(&self, idx: usize) {
+        if let Some(Slot::Running(worker)) = self.slots.get(idx) {
+            let next = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+            worker.launch.store(next, Ordering::Release);
+        }
+    }
     pub fn failed(&self, idx: usize) -> bool {
         matches!(self.slots.get(idx), Some(Slot::Failed { .. }))
     }

@@ -49,26 +49,35 @@ fn election(
     let dst = u32::from(q.dst);
     let g = cfg.global;
     let local = |ip: u32| matches!(ip >> 24, 0 | 127 | 224..=255);
+    let mark = q.mark.unwrap_or_default() & MWAN_MARK_MASK;
+    let code = mark >> 26;
+    let preserved = g.flags & CFG_FLAG_PRESERVE_MARK != 0
+        && code > 0
+        && code <= g.wan_count
+        && cfg
+            .wans
+            .iter()
+            .any(|w| w.enabled && w.slot == code - 1 && w.fwmark == mark);
     let bypass = g.enabled == 0
         || g.wan_count == 0
         || local(src)
         || local(dst)
-        || (g.flags & CFG_FLAG_PRESERVE_MARK != 0 && q.mark.unwrap_or(0) & MWAN_MARK_MASK != 0)
+        || preserved
         || (g.lan_ip_host != 0 && (src == g.lan_ip_host || dst == g.lan_ip_host))
         || (g.lan_mask_host != 0
             && ((src ^ dst) & g.lan_mask_host == 0
                 || (g.lan_ip_host != 0 && (src ^ g.lan_ip_host) & g.lan_mask_host != 0)));
     if bypass {
         return Ok(
-            json!({"basis":"synthetic","gen":generation,"coverage":"bypass","simulated_slot":null,"actual_sticky":"unknown"}),
+            json!({"basis":"synthetic","gen":generation,"coverage":"bypass","preserved_mark":preserved,"simulated_slot":null,"actual_sticky":"unknown"}),
         );
     }
-    let client = cfg.client_rules.iter().find(|r| r.ip_host == src);
-    let prefix = cfg
-        .lpm_rules
-        .iter()
-        .filter(|r| (r.net_host ^ dst).leading_zeros() >= r.prefix_len)
-        .max_by_key(|r| r.prefix_len);
+    let client = cfg.client(src);
+    let prefix = if client.is_none() {
+        cfg.longest(dst)
+    } else {
+        None
+    };
     let rule = client
         .map(|c| c.rule)
         .or_else(|| prefix.map(|p| p.rule))
@@ -89,6 +98,8 @@ fn election(
                 .is_some_and(|r| r.state.is_up())
     });
     let ports = matches!(q.protocol, 6 | 17) && !q.fragment.unwrap_or(false) && q.sport.is_some();
+    let flow_valid = !q.fragment.unwrap_or(false) && (!matches!(q.protocol, 6 | 17) || ports);
+    let sticky_valid = matches!(g.sticky_mode, STICKY_SRC | STICKY_DST) || flow_valid;
     let mut h = src ^ 0x9e37_79b9;
     if g.sticky_mode != STICKY_SRC {
         h = mix(h) ^ dst;
@@ -114,7 +125,10 @@ fn election(
     Ok(
         json!({"basis":"synthetic_miss","gen":generation,"rule_id":if client.is_some(){"client"}else if prefix.is_some(){"lpm"}else{"global"},
         "matched_prefix":prefix.filter(|_|client.is_none()).map(|p|&p.cidr_str),"mode":mode_name(mode),"pin":pin,"fallback":pin.map(|_|rule.fallback!=0),
-        "sticky_possible":pinned.is_none()&&g.sticky_mode!=STICKY_NONE,"actual_sticky":"unknown","bucket":bucket,
+        "sticky_possible":pinned.is_none()&&g.sticky_mode!=STICKY_NONE&&sticky_valid,"actual_sticky":"unknown","bucket":bucket,
+        "conditional":!flow_valid && matches!(q.protocol,6|17) && !q.fragment.unwrap_or(false),
+        "fallback_used":pin.is_some()&&pinned.is_none(),"mark_only":pinned.is_some() && rule.fallback==0,
+        "reachable":slot.and_then(|w|cfg.wans.iter().position(|p|p.slot==w.slot)).and_then(|i|rt.get(i)).map(|r|r.state.is_up()),
         "simulated_slot":slot.map(|w|w.slot),"table":slot.map(|w|w.table_id),"guard":cfg.manage_routes,
         "coverage":if ports{"ipv4"}else{"ipv4_ports_unavailable"},"traffic_verified":false}),
     )
@@ -205,12 +219,58 @@ mod tests {
         };
         let choose = |c: &LoadedConfig| election(c, &rt, &schedule, 1, query()).unwrap();
         assert_eq!(choose(&c)["simulated_slot"], 1);
-        c.client_rules[0].rule.fallback = 1;
+        std::sync::Arc::make_mut(&mut c.rules).client_rules[0]
+            .rule
+            .fallback = 1;
         assert_eq!(choose(&c)["simulated_slot"], 0);
-        c.client_rules.clear();
+        c = crate::config::parse_config_str(
+            "wan a eth1 1 1 1000 none - 2000 1000 3 2\nlpm 203.0.113.0/24 pin a 0",
+        )
+        .unwrap();
         assert_eq!(choose(&c)["matched_prefix"], "203.0.113.0/24");
-        c.lpm_rules.clear();
+        c.rules = Default::default();
         assert_eq!(choose(&c)["actual_sticky"], "unknown");
         assert!(election(&c, &rt, &schedule, 2, query()).is_err());
+    }
+
+    #[test]
+    fn sparse_preservation_includes_down_and_normalizes_fragments() {
+        let mut cfg = crate::config::parse_config_str(
+            "preserve_mark=1\nwan a eth1 1 1 1001 none - 2000 1000 3 2",
+        )
+        .unwrap();
+        cfg.global.wan_count = 2;
+        cfg.wans[0].slot = 1;
+        cfg.wans[0].fwmark = mwan_common::wan_slot_mark(1);
+        let rt = [WanRuntimeState::new(LinkState::Down)];
+        for mode in [
+            STICKY_SRC,
+            STICKY_DST,
+            mwan_common::STICKY_FLOW,
+            STICKY_NONE,
+        ] {
+            cfg.global.sticky_mode = mode;
+            for code in 0..64 {
+                let q = Query {
+                    generation: 1,
+                    family: 4,
+                    src: "10.0.0.3".parse().unwrap(),
+                    dst: "203.0.113.9".parse().unwrap(),
+                    protocol: 6,
+                    sport: None,
+                    dport: None,
+                    mark: Some((code << 26) | 0x123),
+                    fragment: Some(true),
+                };
+                let result = election(&cfg, &rt, &WanSchedule::default(), 1, q).unwrap();
+                assert_eq!(result["coverage"] == "bypass", code == 2);
+                if code != 2 {
+                    assert_eq!(
+                        result["sticky_possible"],
+                        matches!(mode, STICKY_SRC | STICKY_DST)
+                    );
+                }
+            }
+        }
     }
 }

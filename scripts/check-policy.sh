@@ -25,6 +25,7 @@ config_get() {
 		a.device) v=eth1 ;;
 		b.device) v="$dev_fixture" ;;
 		c.device|d.device|e.device) v="eth$2" ;;
+		b.weight) v="$weight_fixture" ;;
 		b.table_id) v="$table_fixture" ;;
 		b.slot) v="$slot_fixture" ;;
 		b.timeout_ms) v="$timeout_fixture" ;;
@@ -43,7 +44,7 @@ config_foreach() {
 	esac
 }
 defaults() {
-	lines="a b" line_fixture=second slot_fixture=""
+	lines="a b" weight_fixture=3 line_fixture=second slot_fixture=""
 	dev_fixture=eth2 table_fixture=1001 timeout_fixture=500 target_fixture=b
 	family_fixture=ipv4 fallback_fixture=0 mode_fixture=weighted
 }
@@ -100,3 +101,21 @@ fi
 grep -q budget_exceeded "$work/error" || { cat "$work/error"; exit 1; }
 cmp "$MWAN_POLICY" "$work/good"
 echo "init policy validation: 2 valid, 11 rejected including Guard tables and budget_exceeded, 0 overwrites"
+
+defaults
+lines="a b"
+mwan_generate_policy
+grep -q '^wan b eth2 3 ' "$MWAN_POLICY"
+cp "$MWAN_POLICY" "$work/good"
+table_fixture=1500
+if mwan_generate_policy 2>/dev/null; then exit 1; fi
+cmp "$MWAN_POLICY" "$work/good"
+printf '{"schema_version":1,"boot_id":"%s","slots":[{"line_id":"old","slot":1,"path_epoch":1,"dev":"eth8","table":1001}]}\n' "$(cat /proc/sys/kernel/random/boot_id)" > "$work/line-slots.json"
+defaults
+if mwan_generate_policy 2>/dev/null; then exit 1; fi
+cmp "$MWAN_POLICY" "$work/good"
+rm -f "$work/line-slots.json"
+printf 'wan a eth1 1 1 1500 none - 1000 500 2 2\nlpm 192.0.2.9/24 mode weighted\nlpm 192.0.2.0/25 mode weighted\nlpm 192.0.2.128/25 mode failover\n' > "$work/standalone"
+"$bin" --check --stats-file "$work/stats" --config "$work/standalone" 2>"$work/warnings"
+grep -q 'fully_covered 192.0.2.0/24' "$work/warnings"
+echo "weight 3 retained, managed 1500 and tombstone rejected, standalone 1500 accepted, union warning verified"

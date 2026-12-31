@@ -66,6 +66,48 @@ impl Protection {
 }
 
 impl RouteManager {
+    #[cfg(test)]
+    pub(crate) fn probe_only_fixture(cfg: &mut LoadedConfig) -> Self {
+        let mut manager = Self::new();
+        let w = &cfg.wans[0];
+        let mut snapshot = Snapshot::default();
+        snapshot.interfaces.entry(w.dev.clone()).or_default().ip = Some([192, 0, 2, 2].into());
+        manager.protection.stages.insert(w.slot, Stage::ProbeOnly);
+        let mut journal = super::preflight::Journal::default();
+        assert_eq!(
+            manager.reconcile(cfg, Ok(snapshot), &mut |args| {
+                journal.record(args);
+                true
+            }),
+            RouteSyncResult::Ready
+        );
+        manager.journal = journal;
+        manager.resolve(cfg, &[], 1).unwrap();
+        manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_fixture(
+        &self,
+        cfg: &LoadedConfig,
+        health: &[LinkState],
+        routes: &str,
+    ) -> Result<(), String> {
+        let rules = concat!(
+            "900: from all lookup main suppress_prefixlength 0\n",
+            "1000: from all fwmark 0x4000000/0xfc000000 lookup 1000\n",
+            "1100: from 192.0.2.2 lookup 1000\n",
+        );
+        let mut snapshot = Snapshot::parse(rules.into(), routes, "");
+        snapshot
+            .interfaces
+            .entry(cfg.wans[0].dev.clone())
+            .or_default()
+            .ip = Some([192, 0, 2, 2].into());
+        self.verify_snapshot(cfg, health, &snapshot)
+            .map_err(|e| e.1)
+    }
+
     pub fn set_lan(&mut self, lan: &str) {
         self.protection.lan = lan.into();
     }
@@ -102,6 +144,7 @@ impl RouteManager {
                 .iter()
                 .filter_map(|(&slot, s)| (*s != Stage::Active).then_some(slot)),
         );
+        fenced.retain(|slot| cfg.wans.iter().any(|w| w.slot == *slot));
         let p = &mut self.protection;
         p.fence.fence(cfg, &fenced, &p.lan)?;
         p.symmetry.symmetry(cfg, &p.lan)?;
@@ -153,13 +196,35 @@ impl RouteManager {
                     return Err("recovery readback failed".into());
                 }
             }
-            self.protection
-                .fence
-                .fence(cfg, &down, &self.protection.lan)?;
-            for (slot, stage) in &mut self.protection.stages {
-                if !down.contains(slot) {
-                    *stage = Stage::Active;
-                }
+        }
+        Ok(())
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.protection
+            .stages
+            .values()
+            .any(|s| *s == Stage::Recovering)
+    }
+
+    // Keep recovering marks fenced until a positive bank and the restored
+    // routes/local selection have all been read back under the same lock.
+    pub fn release_recovered(&mut self, cfg: &LoadedConfig) -> Result<(), String> {
+        if !self.recovering() {
+            return Ok(());
+        }
+        let down = cfg
+            .wans
+            .iter()
+            .filter(|w| self.protection.down(w.slot))
+            .map(|w| w.slot)
+            .collect();
+        self.protection
+            .fence
+            .fence(cfg, &down, &self.protection.lan)?;
+        for stage in self.protection.stages.values_mut() {
+            if *stage == Stage::Recovering {
+                *stage = Stage::Active;
             }
         }
         Ok(())

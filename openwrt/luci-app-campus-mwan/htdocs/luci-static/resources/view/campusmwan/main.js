@@ -1218,6 +1218,7 @@ return view.extend({
 		o = s.option(form.Value, 'sticky_timeout_s', _('粘滞超时时间 (秒，0 表示不限时)'));
 		o.validate = validateStickyTimeout;
 		o.default = '600';
+		o = s.option(form.Flag, 'surplus_trim', _('按配额偏差调整加权环溢出')); o.default = '0'; o.rmempty = false;
 		o = s.option(form.Flag, 'manage_routes', _('自动维护每出口独立路由表与 ip rule fwmark')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.DummyValue, '_ct_scope', _('连接跟踪清理'));
 		o.default = _('无法验证连接归属时禁用');
@@ -1230,9 +1231,9 @@ return view.extend({
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Value, 'device', _('Linux 网卡名（留空自动解析）')); o.placeholder = 'eth1 / pppoe-wan';
 		o.validate = validateDevice;
-		o = s.option(form.Value, 'weight', _('权重')); o.datatype = 'range(1,100)'; o.default = '1';
+		o = s.option(form.Value, 'weight', _('权重')); o.datatype = 'range(1,100)'; o.default = '1'; o.rmempty = false;
 		o = s.option(form.Value, 'metric', _('优先级跃点')); o.datatype = 'uinteger'; o.placeholder = '自动递增 (10,20...)';
-		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'or(range(100,252),range(256,65000))'; o.placeholder = '留空自动分配 (1000+)';
+		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'range(1000,1023)'; o.placeholder = '留空自动分配 (1000+)';
 		o = s.option(form.ListValue, 'probe_mode', _('探测协议'));
 		o.value('tcp', 'TCP');
 		o.value('icmp', 'ICMP');

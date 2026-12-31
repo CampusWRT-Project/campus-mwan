@@ -52,6 +52,23 @@ pub fn check_budget(cfg: &LoadedConfig, boot: &str) -> Result<(), &'static str> 
     Ok(())
 }
 
+pub fn probe_limit(boot: &str) -> Result<usize, &'static str> {
+    let Some(grant) = read_budget().map_err(|_| "invalid_budget")? else {
+        return Ok(48);
+    };
+    if grant["schema_version"] != 1 || grant["boot_id"] != boot {
+        return Ok(48);
+    }
+    match grant["limits"]["mwan_lines"]
+        .as_u64()
+        .ok_or("invalid_budget")?
+    {
+        0..=4 => Ok(8),
+        5..=12 => Ok(24),
+        _ => Ok(48),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

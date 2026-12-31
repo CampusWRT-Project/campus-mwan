@@ -226,7 +226,12 @@ const methods = {
 	explain_selection: {
 		args: { generation: 0, family: 4, src: '', dst: '', protocol: 0, sport: 0, dport: 0, fragment: false, mark: 0 },
 		call: function(req) {
-			const encoded = sprintf('%J', req.args);
+			const query = { ...req.args };
+			if (query.fragment || (query.protocol != 6 && query.protocol != 17)) {
+				delete query.sport;
+				delete query.dport;
+			}
+			const encoded = sprintf('%J', query);
 			if (length(encoded) > 1024)
 				return { error: 'invalid_query' };
 			const sock = socket.connect({ path: DIR + 'explain.sock' }, null, { socktype: socket.SOCK_STREAM }, 200);

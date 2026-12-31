@@ -67,8 +67,15 @@ pub(super) fn bounded_output(cmd: &mut Command) -> io::Result<Output> {
 }
 
 fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    until(cmd, Instant::now() + timeout)
+}
+
+pub(super) fn until(cmd: &mut Command, deadline: Instant) -> io::Result<Output> {
     let (mut out, stdout) = capture()?;
     let (mut err, stderr) = capture()?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(stdout)
@@ -76,7 +83,6 @@ fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
         .spawn()?;
     // Command is reusable and otherwise retains both writer descriptors.
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let deadline = Instant::now() + timeout;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let result = (|| loop {
@@ -98,7 +104,9 @@ fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
                 stderr,
             });
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(
+            Duration::from_millis(2).min(deadline.saturating_duration_since(Instant::now())),
+        );
     })();
     if result.is_err() {
         // The child may already have exited between try_wait and kill.

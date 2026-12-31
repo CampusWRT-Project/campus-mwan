@@ -33,6 +33,7 @@ impl Interface {
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub rules: String,
+    pub witnesses: u8,
     pub interfaces: BTreeMap<String, Interface>,
     pub tables: BTreeMap<u32, Vec<Route>>,
     // Separate from owned entries so disposal cannot mutate foreign routes.
@@ -55,7 +56,7 @@ impl Snapshot {
             return Err("invalid /proc/net/route header".into());
         }
         let mut snapshot = Self::parse(rules, &routes, &main);
-        for (dev, ip) in addresses()? {
+        for (dev, ip) in addresses()?.primary {
             snapshot.interfaces.entry(dev).or_default().ip = Some(ip);
         }
         Ok(snapshot)
@@ -64,6 +65,7 @@ impl Snapshot {
     pub fn parse(rules: String, routes: &str, main: &str) -> Self {
         let mut snapshot = Self {
             rules,
+            witnesses: witnesses(routes),
             ..Self::default()
         };
         for line in routes.lines() {
@@ -342,14 +344,44 @@ impl Route {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Addresses {
+    primary: BTreeMap<String, Ipv4Addr>,
+    owners: Vec<(u32, Ipv4Addr)>,
+    incomplete: bool,
+}
+
+impl Addresses {
+    pub(super) fn observe(&mut self, name: &str, index: Option<u32>, ip: Ipv4Addr) {
+        // Preserve the existing first-address source picker independently.
+        if !self.primary.contains_key(name) {
+            self.primary.insert(name.to_owned(), ip);
+        }
+        if let Some(i) = index.filter(|_| self.owners.len() < 128) {
+            self.owners.push((i, ip));
+        } else {
+            self.incomplete = true;
+        }
+    }
+    pub(super) fn exclusive(&self, index: u32, ip: Ipv4Addr) -> bool {
+        !self.incomplete
+            && self
+                .owners
+                .iter()
+                .filter(|(i, a)| *i == index || *a == ip)
+                .copied()
+                .eq([(index, ip)])
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn addresses() -> Result<BTreeMap<String, Ipv4Addr>, String> {
+pub(super) fn addresses() -> Result<Addresses, String> {
     let mut head = std::ptr::null_mut();
     // SAFETY: head is a writable out-pointer and the list is freed once below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(format!("getifaddrs: {}", std::io::Error::last_os_error()));
     }
-    let mut found = BTreeMap::new();
+    let mut found = Addresses::default();
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: cur points to a live node in the owned address list.
@@ -362,9 +394,11 @@ pub(super) fn addresses() -> Result<BTreeMap<String, Ipv4Addr>, String> {
                 let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
                 // SAFETY: AF_INET identifies a sockaddr_in with an initialized sin_addr.
                 let addr = unsafe { (*ifa.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr };
-                found
-                    .entry(name.to_string_lossy().into_owned())
-                    .or_insert(Ipv4Addr::from(addr.to_ne_bytes()));
+                if let Ok(dev) = name.to_str() {
+                    found.observe(dev, super::ifindex(dev), Ipv4Addr::from(addr.to_ne_bytes()));
+                } else {
+                    found.incomplete = true;
+                }
             }
         }
         cur = ifa.ifa_next;
@@ -375,6 +409,57 @@ pub(super) fn addresses() -> Result<BTreeMap<String, Ipv4Addr>, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn addresses() -> Result<BTreeMap<String, Ipv4Addr>, String> {
+pub(super) fn addresses() -> Result<Addresses, String> {
     Err("getifaddrs requires Linux".into())
+}
+
+pub(super) const WITNESSES: [Ipv4Addr; 8] = [
+    Ipv4Addr::new(192, 0, 2, 253),
+    Ipv4Addr::new(198, 18, 0, 1),
+    Ipv4Addr::new(198, 51, 100, 253),
+    Ipv4Addr::new(203, 0, 113, 253),
+    Ipv4Addr::new(198, 19, 255, 253),
+    Ipv4Addr::new(192, 0, 2, 1),
+    Ipv4Addr::new(198, 51, 100, 1),
+    Ipv4Addr::new(203, 0, 113, 1),
+];
+
+pub(super) fn witnesses(routes: &str) -> u8 {
+    if routes.trim().is_empty() {
+        return 0;
+    }
+    let mut mask = u8::MAX;
+    for line in routes.lines() {
+        let table = field(line, "table").unwrap_or("254");
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
+            return 0;
+        };
+        if first == "nexthop" {
+            continue;
+        }
+        let dest = if first.contains('.') || first == "default" {
+            first
+        } else if let Some(d) = words.next() {
+            d
+        } else {
+            return 0;
+        };
+        if dest == "default" {
+            continue;
+        }
+        let Some((net, len)) = crate::config::parse_cidr_host(dest) else {
+            return 0;
+        };
+        // Also exclude delegated host routes outside main/local.
+        if len == 0 || (len != 32 && !matches!(table, "254" | "255" | "main" | "local")) {
+            continue;
+        }
+        for (i, ip) in WITNESSES.iter().enumerate() {
+            if (u32::from(*ip) ^ net).leading_zeros() >= len {
+                mask &= !(1 << i);
+            }
+        }
+    }
+    mask
 }

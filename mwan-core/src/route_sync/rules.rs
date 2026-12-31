@@ -40,23 +40,6 @@ fn mark_spec(slot: u32) -> String {
     format!("{:#x}/{MWAN_MARK_MASK:#x}", wan_slot_mark(slot))
 }
 
-/// Delete every observed copy before releasing a table. A presence set
-/// alone can hide duplicate mark rules left by another service restart.
-fn retire_mark(
-    text: &str,
-    mark: Rule,
-    rules: &mut Rules,
-    run: &mut impl FnMut(&[&str]) -> bool,
-) -> bool {
-    for _ in text.lines().filter(|line| Rule::parse(line) == Some(mark)) {
-        rules.insert(mark);
-        if !mark.set(rules, Presence::Absent, run) {
-            return false;
-        }
-    }
-    true
-}
-
 pub(super) fn retire(
     previous: &BTreeSet<(u32, u32)>,
     desired: &BTreeMap<u32, super::ManagedSlot>,
@@ -64,42 +47,95 @@ pub(super) fn retire(
     rules: &mut Rules,
     run: &mut impl FnMut(&[&str]) -> bool,
 ) -> bool {
-    use Presence::Absent;
-    let mut ok = true;
-    // Retire only selectors that belong to our old or current slot/table pairs.
-    // A table can move between slots, so never flush a table still in use.
-    for (slot, id) in previous.iter().copied() {
-        if !desired.get(&slot).is_some_and(|w| w.table_id == id) {
-            ok &= retire_mark(&snapshot.rules, Rule::Mark(slot, id), rules, run);
-        }
-    }
-    for id in previous.iter().map(|&(_, id)| id).collect::<BTreeSet<_>>() {
-        if desired.values().any(|w| w.table_id == id) {
-            continue;
-        }
-        if rules
-            .iter()
-            .any(|r| matches!(r, Rule::Mark(_, table) if *table == id))
-        {
-            ok = false;
-            continue;
-        }
-        ok &= Rule::Local(id).set(rules, Absent, run);
-        for route in snapshot.owned_routes(id) {
-            ok &= route.apply(id, "del", run);
-        }
-    }
-    for rule in rules.clone() {
-        if let Rule::Source(slot, id, ip) = rule {
-            let next = desired.get(&slot).filter(|s| s.table_id == id);
-            if (next.is_some() || previous.contains(&(slot, id)))
-                && next.and_then(|s| s.wan_ip) != Some(ip)
+    retire_with(previous, desired, snapshot, rules, run, || {
+        super::snapshot::read_ip(&["rule", "show"])
+    })
+}
+
+pub(super) fn retire_with(
+    previous: &BTreeSet<(u32, u32)>,
+    desired: &BTreeMap<u32, super::ManagedSlot>,
+    snapshot: &super::Snapshot,
+    rules: &mut Rules,
+    run: &mut impl FnMut(&[&str]) -> bool,
+    read: impl FnOnce() -> Result<String, String>,
+) -> bool {
+    let retiring: BTreeSet<_> = previous
+        .iter()
+        .map(|&(_, id)| id)
+        .filter(|id| !desired.values().any(|w| w.table_id == *id))
+        .collect();
+    let mut failed = BTreeSet::new();
+    // Count duplicates in the actual dump. A presence set loses multiplicity.
+    for rule in snapshot.rules.lines().filter_map(Rule::parse) {
+        let id = match rule {
+            Rule::Mark(s, id)
+                if previous.contains(&(s, id))
+                    && !desired.get(&s).is_some_and(|w| w.table_id == id) =>
             {
-                ok &= rule.set(rules, Absent, run);
+                id
+            }
+            Rule::Source(s, id, ip) => {
+                let next = desired.get(&s).filter(|w| w.table_id == id);
+                if (!previous.contains(&(s, id)) && next.is_none())
+                    || next.and_then(|w| w.wan_ip) == Some(ip)
+                {
+                    continue;
+                }
+                id
+            }
+            Rule::Local(id) if retiring.contains(&id) => id,
+            _ => continue,
+        };
+        rules.insert(rule);
+        if !rule.set(rules, Presence::Absent, run) {
+            failed.insert(id);
+        }
+    }
+    if retiring.is_empty() {
+        return failed.is_empty();
+    }
+    let Ok(text) = read() else {
+        return false;
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    for line in text.lines() {
+        if let Some(table) = field(line, "lookup").or_else(|| field(line, "table")) {
+            let Some(id) = integer(table) else {
+                return false;
+            };
+            if retiring.contains(&id) {
+                failed.insert(id);
             }
         }
     }
-    ok
+    for id in retiring {
+        if failed.contains(&id) {
+            continue;
+        }
+        let routes = snapshot.owned_routes(id);
+        if !routes
+            .iter()
+            .filter(|r| **r != super::Route::Unreachable)
+            .all(|r| r.apply(id, "del", run))
+            || (routes.contains(&super::Route::Unreachable)
+                && !super::Route::Unreachable.apply(id, "del", run))
+        {
+            failed.insert(id);
+        }
+    }
+    failed.is_empty()
+}
+
+pub(super) fn witness(mask: u8, cfg: &super::LoadedConfig) -> Result<Ipv4Addr, String> {
+    let targets: BTreeSet<_> = cfg.wans.iter().flat_map(|w| w.probe_addresses()).collect();
+    super::snapshot::WITNESSES
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, ip)| (mask & (1 << i) != 0 && !targets.contains(&ip)).then_some(ip))
+        .ok_or_else(|| "no_default_witness".into())
 }
 
 impl Rule {

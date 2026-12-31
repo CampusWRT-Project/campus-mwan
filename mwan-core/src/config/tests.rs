@@ -205,3 +205,29 @@ fn line_and_symmetric_scope_validation() {
         assert!(parse_config_str(&bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn cidr_union_excludes_only_provable_bypasses_and_all_clients() {
+    let run = |text: &str| {
+        parse_config_str(&format!("wan a eth1 1 1 auto none - 1000 500 2 2\n{text}"))
+            .unwrap()
+            .coverage(|_, _| {})
+    };
+    let halves="lpm 192.0.2.91/24 mode weighted\nlpm 192.0.2.0/25 mode weighted\nlpm 192.0.2.128/25 mode failover";
+    assert_eq!(run(halves), 1);
+    assert_eq!(run(&halves.replace("128/25", "128/26")), 0);
+    assert_eq!(
+        run(&format!(
+            "{}\nlpm 192.0.2.192/26 mode failover",
+            halves.replace("128/25", "128/26")
+        )),
+        1
+    );
+    assert_eq!(run("lpm 0.0.0.0/0 mode weighted\nlpm 0.0.0.0/1 mode weighted\nlpm 128.0.0.0/1 mode weighted"),1);
+    let clients="lpm 203.0.113.9/32 pin a 0\nclient 10.0.0.0 pin a 1\nclient 10.0.0.2 pin a 1\nclient 10.0.0.3 mode failover";
+    assert_eq!(run(clients), 0);
+    let lan = format!("lan_ip=10.0.0.1\nlan_mask=255.255.255.252\n{clients}");
+    assert_eq!(run(&lan), 1);
+    assert_eq!(run(&lan.replace("10.0.0.2", "10.0.0.9")), 0);
+    assert_eq!(run("lpm 255.255.255.255/32 mode weighted"), 1);
+}

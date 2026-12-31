@@ -69,8 +69,9 @@ fn stage_reload(
     }
     // A candidate can omit a conflicting old selector. Validate both plans
     // before retiring any path, even when its slot disappears on reload.
-    routes.check_active(lock, cfg)?;
     op.bind(next)?;
+    routes.check_active(lock, cfg, Some(next))?;
+    prober::preflight(&cfg.wans, &next.wans, &op.boot)?;
     let result = routes.sync_routes(lock, next);
     let preflight = matches!(
         result,
@@ -85,7 +86,26 @@ fn stage_reload(
     if let Err(e) = routes.resolve(next, &cfg.wans, op.generation) {
         return Err(restore_routes(lock, routes, cfg, runtime, e));
     }
-    let (workers, states) = prepare_probes((prober, &cfg.wans, runtime), routes, next, tx, now);
+    if let Err(e) = prober::preflight(&cfg.wans, &next.wans, &op.boot) {
+        return Err(restore_routes(lock, routes, cfg, runtime, e));
+    }
+    // Only a genuinely superseded path may leave an unacknowledged
+    // withdrawal behind. A target or weight edit cannot clear the latch.
+    if runtime.iter().zip(&cfg.wans).any(|(rt, old)| {
+        rt.barrier.is_some()
+            && next.wans.iter().any(|w| {
+                w.slot == old.slot && w.line_id == old.line_id && w.path_epoch == old.path_epoch
+            })
+    }) {
+        return Err(restore_routes(
+            lock,
+            routes,
+            cfg,
+            runtime,
+            "withdrawal pending".into(),
+        ));
+    }
+    let (workers, mut states) = prepare_probes((prober, &cfg.wans, runtime), routes, next, tx, now);
     if !sync_local(lock, routes, next, &states) {
         return Err(restore_routes(
             lock,
@@ -95,12 +115,22 @@ fn stage_reload(
             "local output rule failed".into(),
         ));
     }
+    for (rt, w) in states.iter_mut().zip(&next.wans) {
+        rt.expire(w, Instant::now());
+    }
     let snap = health_snapshot(&states);
     let previous = health_snapshot(runtime);
     let before = engine.generation();
     {
         if let Err(e) = engine
             .apply_config(next, &snap)
+            .and_then(|()| {
+                if routes.recovering() {
+                    verify_transition(lock, routes, engine, next, &states)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|()| confirm(lock, routes, engine, next, &states, op))
         {
             let mut error =
@@ -129,6 +159,48 @@ fn restore_routes(
         error.push_str(", local output rollback failed");
     }
     error
+}
+
+// Failed protection can revoke admission but cannot grant it. Keep the
+// barrier until a later verified transaction, even if this write succeeds.
+fn restrict_health(
+    engine: &mut MwanEbpfEngine,
+    cfg: &config::LoadedConfig,
+    runtime: &mut [WanRuntimeState],
+    applied: &mut [(bool, u32)],
+) {
+    let mut safe = applied.to_vec();
+    for (rt, (up, rtt)) in runtime.iter_mut().zip(&mut safe) {
+        if !*up {
+            rt.state = prober::LinkState::Down;
+        }
+        if !rt.state.is_up() {
+            *up = false;
+            *rtt = 0;
+        }
+    }
+    match engine.apply_config(cfg, &safe) {
+        Ok(()) => applied.copy_from_slice(&safe),
+        Err(e) => eprintln!("campus-mwan: admission restriction failed: {e}"),
+    }
+}
+
+fn verify_transition(
+    lock: &RouteLock,
+    routes: &mut RouteManager,
+    engine: &MwanEbpfEngine,
+    cfg: &config::LoadedConfig,
+    runtime: &[WanRuntimeState],
+) -> Result<(), String> {
+    if !cfg.manage_routes {
+        return Ok(());
+    }
+    let states: Vec<_> = runtime.iter().map(|r| r.state).collect();
+    routes
+        .verify(lock, cfg, &states)
+        .and_then(|()| engine.verify())
+        .map_err(|e| e.1)?;
+    routes.release_recovered(cfg)
 }
 
 fn confirm(
@@ -174,6 +246,7 @@ fn main() {
     }
 
     let mut cfg = load_config_file(&cli.config_path).unwrap_or_else(|e| startup_error(e));
+    cfg.managed = cli.managed;
     if cli.no_route_sync {
         cfg.manage_routes = false;
     }
@@ -184,6 +257,9 @@ fn main() {
     if cli.check {
         let boot = receipt::boot().unwrap_or_else(|e| startup_error(format_args!("boot ID: {e}")));
         config::check_budget(&cfg, &boot).unwrap_or_else(|code| startup_error(code));
+        receipt::Operations::preview(&mut cfg, dir, &boot).unwrap_or_else(|e| startup_error(e));
+        prober::preflight(&[], &cfg.wans, &boot).unwrap_or_else(|e| startup_error(e));
+        cfg.coverage_warnings();
         println!(
             "IPv4 only. Non-initial fragments lack ports. {} WANs, {} clients, {} prefixes.",
             cfg.wans.len(),
@@ -205,6 +281,10 @@ fn main() {
         explain::listen(dir).unwrap_or_else(|e| startup_error(format_args!("explain socket: {e}")));
     let mut route_mgr = RouteManager::new();
     route_mgr.set_lan(&cli.iface);
+    if let Err(e) = prober::preflight(&[], &cfg.wans, &op.boot) {
+        op.fail("rejected", "probe_fd_budget");
+        startup_error(e);
+    }
     let startup = route_mgr.sync_routes(&lock, &cfg);
     if let Some(reason) = route_error(startup) {
         op.fail("rejected", "route_preflight");
@@ -213,6 +293,11 @@ fn main() {
     }
     if let Err(e) = route_mgr.resolve(&mut cfg, &[], op.generation) {
         op.fail("failed", "slot_identity");
+        route_mgr.cleanup(&lock);
+        startup_error(e);
+    }
+    if let Err(e) = prober::preflight(&[], &cfg.wans, &op.boot) {
+        op.fail("failed", "probe_fd_budget");
         route_mgr.cleanup(&lock);
         startup_error(e);
     }
@@ -256,11 +341,8 @@ fn main() {
     } else if let Err(e) = confirm(&lock, &route_mgr, &engine, &cfg, &runtime, &mut op) {
         reload.degraded(e);
     }
-    route_mgr.commit_offloads(&lock, &cfg, runtime.iter().map(|r| r.state.is_up()));
+    reload.retirements.accept(&cfg, &initial_snap, &op);
     drop(lock);
-    reload.active_id = op
-        .active()
-        .map_or_else(String::new, |(id, _, _)| id.to_owned());
     let mut exporter = StatsExporter::new();
 
     let stats_interval = Duration::from_millis(cli.stats_interval_ms);
@@ -269,6 +351,7 @@ fn main() {
     let mut last_stats_write = Instant::now() - stats_interval;
     let mut last_route_sync = Instant::now();
     let mut last_hook_check = Instant::now();
+    let mut applied = initial_snap;
     let mut health_pending = false;
     let mut resume_at = Instant::now();
     while !STOP_FLAG.load(Ordering::Relaxed) {
@@ -286,7 +369,8 @@ fn main() {
         if RELOAD_FLAG.swap(false, Ordering::Relaxed) {
             reload.request(epoch.elapsed());
         }
-        if reload.due(epoch.elapsed()) {
+        health_pending |= rx.try_recv().is_ok();
+        if !prober.pending_fall(&applied) && reload.due(epoch.elapsed()) {
             // Reopen the atomic policy path on every attempt. Never replay a
             // cached candidate after a newer HUP or an invalid replacement.
             force_stats = true;
@@ -300,6 +384,7 @@ fn main() {
                     reload.reject(e);
                 }
                 Ok(mut next) => {
+                    next.managed = cli.managed;
                     next.manage_routes &= !cli.no_route_sync;
                     if let Err(e) = op.begin(next.request.as_deref(), reload.backoff_s) {
                         reload.reject(e.to_string());
@@ -322,6 +407,12 @@ fn main() {
                             continue;
                         }
                     };
+                    // A lock wait can span multiple probe rounds.
+                    if prober.pending_fall(&applied) {
+                        reload.retry("withdrawal pending".into(), epoch.elapsed());
+                        health_pending = true;
+                        continue;
+                    }
                     match stage_reload(
                         (&prober, &cfg, &runtime),
                         &mut next,
@@ -331,6 +422,14 @@ fn main() {
                         epoch.elapsed(),
                         &mut op,
                     ) {
+                        Err(error)
+                            if error.starts_with("probe_fd_")
+                                && !error.contains("rollback failed") =>
+                        {
+                            op.fail("rejected", "probe_fd_budget");
+                            eprintln!("campus-mwan: {error}");
+                            reload.reject(error);
+                        }
                         Err(error) => {
                             op.fail(
                                 if error.contains("rollback failed") {
@@ -349,24 +448,16 @@ fn main() {
                             }
                         }
                         Ok((workers, states)) => {
-                            route_mgr.commit_offloads(
-                                &lock,
-                                &next,
-                                states.iter().map(|r| r.state.is_up()),
-                            );
+                            reload
+                                .retirements
+                                .accept(&next, &health_snapshot(&states), &op);
                             drop(lock);
                             prober = workers;
                             runtime = states;
-                            let active_id = op
-                                .active()
-                                .map_or_else(String::new, |(id, _, _)| id.to_owned());
-                            let mut retirements = std::mem::take(&mut reload.retirements);
-                            if let Ok(now) = receipt::now() {
-                                retirements.removed(&cfg, &next, &active_id, now)
-                            }
+                            applied = health_snapshot(&runtime);
+                            let retirements = std::mem::take(&mut reload.retirements);
                             cfg = next;
                             reload = ReloadState {
-                                active_id,
                                 retirements,
                                 health_seq: reload.health_seq,
                                 ..Default::default()
@@ -389,7 +480,11 @@ fn main() {
             .min(Duration::from_millis(100));
 
         prober.retry(&cfg.wans, &tx, epoch.elapsed());
-        health_pending |= rx.recv_timeout(wait_ms).is_ok();
+        if !health_pending {
+            health_pending = control::wait_health(&rx, &runtime, &cfg.wans, wait_ms);
+        } else if Instant::now() < resume_at {
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let cur_route_interval =
             if reload.needs_repair() || route_mgr.has_unresolved_gateway(&cfg.wans) {
                 route_fast_interval
@@ -404,7 +499,7 @@ fn main() {
             op.revision().is_some()
                 && !op.pending
                 && !reload.needs_repair()
-                && reload.retirements.due(&cfg, &reload.active_id, now)
+                && reload.retirements.due(now)
         });
         // Wait outside the shared locks. Leave probe samples queued on contention.
         let hook_due = last_hook_check.elapsed() >= Duration::from_secs(1);
@@ -413,7 +508,7 @@ fn main() {
         .then(|| {
             let lock = RouteLock::acquire(&cfg, &mut op)?;
             if health_pending || retirement.is_some() {
-                route_mgr.check_active(&lock, &cfg)?;
+                route_mgr.check_active(&lock, &cfg, None)?;
             }
             Ok::<_, &'static str>(lock)
         });
@@ -449,27 +544,19 @@ fn main() {
                     force_stats = true;
                 }
             }
-            if let Some(now) = retirement.filter(|_| !reload.needs_repair() && !op.pending) {
-                reload
-                    .retirements
-                    .retry(&lock, &cfg, &reload.active_id, now);
-            }
-            let previous = health_snapshot(&runtime);
             let mut health_changed = false;
             // Leave events arriving during a hook-only cycle queued until
             // the next cycle has validated the active selectors.
             if health_pending {
                 health_pending = false;
-                for upd in prober.drain() {
-                    apply_health_update(
-                        &route_mgr,
-                        &cfg,
-                        &mut runtime,
-                        upd,
-                        &mut health_changed,
-                        &mut reload,
-                    );
-                }
+                health_changed = control::drain_health(
+                    &prober,
+                    &route_mgr,
+                    &cfg,
+                    &mut runtime,
+                    &mut reload,
+                    op.active_id(),
+                );
             }
             force_stats |= health_changed;
             let mut refreshed = false;
@@ -480,15 +567,10 @@ fn main() {
                     RouteSyncResult::SnapshotFailed(_) | RouteSyncResult::Conflict(_)
                 );
                 let error = route_error(result);
-                let repairing = reload.needs_repair();
+
                 if let Some(reason) = error {
                     op.defer_refresh("route_sync_failed", "routes");
                     reload.degraded(reason);
-                    force_stats = true;
-                } else if repairing {
-                    // A failed schedule write or rollback invalidates the cache
-                    // shortcut. Republish and verify even an unchanged policy.
-                    reload.finish_repair(engine.apply_config(&cfg, &health_snapshot(&runtime)));
                     force_stats = true;
                 }
                 if !preflight {
@@ -503,6 +585,8 @@ fn main() {
                                     &cfg,
                                     &mut runtime,
                                     HealthUpdate {
+                                        generation: 0,
+                                        positive: None,
                                         link: "unknown",
                                         service: "unmeasured",
                                         cancelled: 0,
@@ -512,7 +596,7 @@ fn main() {
                                         loss_pct: if link_up.is_up() { 0.0 } else { 100.0 },
                                     },
                                     &mut force_stats,
-                                    &mut reload,
+                                    (&mut reload, op.active_id()),
                                 );
                             }
                         }
@@ -520,24 +604,53 @@ fn main() {
                 }
                 last_route_sync = Instant::now();
             }
-            if (health_changed || refreshed) && !sync_local(&lock, &mut route_mgr, &cfg, &runtime) {
-                if !reload.needs_repair() {
-                    op.defer_refresh("route_protection", "local_out");
-                    reload.degraded("local output rule failed".into());
+            let barrier = runtime.iter().any(|r| r.barrier.is_some());
+            let reconcile = health_changed || refreshed || barrier;
+            let repair = reload.needs_repair() && refreshed;
+            let protected = !reconcile || sync_local(&lock, &mut route_mgr, &cfg, &runtime);
+            let current = control::current_health(&mut runtime, &cfg.wans, Instant::now());
+            let changed = current != applied;
+            if !protected {
+                if changed {
+                    restrict_health(&mut engine, &cfg, &mut runtime, &mut applied);
+                }
+                op.defer_refresh("route_protection", "local_out");
+                reload.degraded("local output rule failed".into());
+                force_stats = true;
+            } else if changed || repair || barrier {
+                let result =
+                    control::commit_health(&prober, &cfg, &mut runtime, op.active_id(), |states| {
+                        engine.apply_config(&cfg, &current)?;
+                        if reconcile {
+                            verify_transition(&lock, &mut route_mgr, &engine, &cfg, states)?;
+                        }
+                        Ok(())
+                    });
+                match result {
+                    Err(e) => {
+                        op.defer_refresh("health_update_failed", "maps");
+                        reload.degraded(e);
+                        if changed {
+                            restrict_health(&mut engine, &cfg, &mut runtime, &mut applied);
+                        }
+                    }
+                    Ok(()) => {
+                        applied = current;
+                        if repair {
+                            reload.finish_repair(Ok(()));
+                        }
+                    }
                 }
                 force_stats = true;
             }
-
-            let current = health_snapshot(&runtime);
-            if current != previous {
-                if let Err(e) = engine.apply_config(&cfg, &current) {
-                    op.defer_refresh("health_update_failed", "maps");
-                    reload.degraded(e);
-                    force_stats = true;
-                }
+            if reconcile
+                && (!reload.needs_repair()
+                    || (barrier && !runtime.iter().any(|r| r.barrier.is_some())))
+            {
+                reload.retirements.accept(&cfg, &applied, &op);
             }
-            if (health_changed || refreshed) && !reload.needs_repair() {
-                route_mgr.commit_offloads(&lock, &cfg, runtime.iter().map(|r| r.state.is_up()));
+            if let Some(now) = retirement.filter(|_| !reload.needs_repair() && !op.pending) {
+                reload.retirements.retry(&lock, &cfg, &applied, &op, now);
             }
             if refreshed && cfg.manage_routes && reload.request_error.is_none() {
                 let mut next = cfg.clone();
@@ -551,10 +664,6 @@ fn main() {
                 } else if op.pending && !reload.needs_repair() {
                     if let Err(e) = confirm(&lock, &route_mgr, &engine, &cfg, &runtime, &mut op) {
                         reload.degraded(e)
-                    } else {
-                        reload.active_id = op
-                            .active()
-                            .map_or_else(String::new, |(id, _, _)| id.to_owned());
                     }
                 }
             }
@@ -590,7 +699,7 @@ fn main() {
     // Run route/ECM cleanup and detach eBPF BEFORE waiting on prober threads so procd's
     // SIGTERM grace window never kills mwan-core with stale ip rules left behind.
     match RouteLock::acquire(&cfg, &mut op).and_then(|lock| {
-        route_mgr.check_active(&lock, &cfg)?;
+        route_mgr.check_active(&lock, &cfg, None)?;
         Ok(lock)
     }) {
         Ok(lock) => {

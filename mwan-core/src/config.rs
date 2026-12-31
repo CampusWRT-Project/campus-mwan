@@ -4,7 +4,10 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 mod budget;
-pub use budget::check_budget;
+mod image;
+pub use image::RuleImage;
+mod coverage;
+pub use budget::{check_budget, probe_limit};
 
 use mwan_common::{
     wan_slot_mark, GlobalConfig, PolicyRule, CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_FAILOVER,
@@ -97,27 +100,36 @@ pub struct ClientPolicyEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedConfig {
+    pub managed: bool,
+    pub surplus_trim: bool,
     pub request: Option<String>,
     pub global: GlobalConfig,
     pub manage_routes: bool,
     pub symmetric_return: bool,
     pub flush_ct_on_fail: bool,
     pub wans: Vec<WanConfig>,
-    pub lpm_rules: Vec<LpmPolicyEntry>,
-    pub client_rules: Vec<ClientPolicyEntry>,
+    pub rules: std::sync::Arc<RuleImage>,
+}
+
+impl std::ops::Deref for LoadedConfig {
+    type Target = RuleImage;
+    fn deref(&self) -> &RuleImage {
+        &self.rules
+    }
 }
 
 impl Default for LoadedConfig {
     fn default() -> Self {
         Self {
+            managed: false,
+            surplus_trim: false,
             request: None,
             global: GlobalConfig::default(),
             manage_routes: true,
             symmetric_return: false,
             flush_ct_on_fail: false,
             wans: Vec::new(),
-            lpm_rules: Vec::new(),
-            client_rules: Vec::new(),
+            rules: Default::default(),
         }
     }
 }
@@ -324,6 +336,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     }
     let mut keys = HashSet::new();
     let mut cfg = LoadedConfig::default();
+    let mut image = RuleImage::default();
     let mut raw_rules: Vec<RawRule> = Vec::new();
     let mut preserve_mark = false;
 
@@ -368,6 +381,7 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 "family" if matches!(val, "4" | "ipv4") => {}
                 "preserve_mark" => preserve_mark = parse_bool(val)?,
                 "symmetric_return" => cfg.symmetric_return = parse_bool(val)?,
+                "surplus_trim" => cfg.surplus_trim = parse_bool(val)?,
                 "manage_routes" => cfg.manage_routes = parse_bool(val)?,
                 "flush_ct_on_fail" => cfg.flush_ct_on_fail = parse_bool(val)?,
                 _ => return Err("unsupported setting or family (IPv4 only)".into()),
@@ -575,40 +589,32 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
         };
 
         if rr.is_lpm {
-            if cfg.lpm_rules.len() >= 1024 {
+            if image.lpm_rules.len() >= 1024 {
                 return Err("too many CIDR rules (maximum 1024)".into());
             }
             let (net_host, prefix_len) = parse_cidr_host(&rr.selector)
                 .ok_or_else(|| format!("invalid CIDR selector '{}'", rr.selector))?;
-            if cfg
-                .lpm_rules
-                .iter()
-                .any(|r| r.net_host == net_host && r.prefix_len == prefix_len)
-            {
-                return Err("duplicate CIDR".into());
-            }
-            cfg.lpm_rules.push(LpmPolicyEntry {
+            image.lpm_rules.push(LpmPolicyEntry {
                 net_host,
                 prefix_len,
                 cidr_str: format!("{}/{}", format_ipv4_host(net_host), prefix_len),
                 rule,
             });
         } else {
-            if cfg.client_rules.len() >= 256 {
+            if image.client_rules.len() >= 256 {
                 return Err("too many client rules (maximum 256)".into());
             }
             let ip_host = parse_ipv4_host(&rr.selector)
                 .ok_or_else(|| format!("invalid client selector '{}'", rr.selector))?;
-            if cfg.client_rules.iter().any(|r| r.ip_host == ip_host) {
-                return Err("duplicate client".into());
-            }
-            cfg.client_rules.push(ClientPolicyEntry { ip_host, rule });
+            image.client_rules.push(ClientPolicyEntry { ip_host, rule });
         }
     }
 
     if cfg.wans.is_empty() {
         return Err("empty WAN plan".into());
     }
+    image.index()?;
+    cfg.rules = std::sync::Arc::new(image);
     Ok(cfg)
 }
 

@@ -52,7 +52,6 @@ struct ManagedSlot {
 
 pub struct RouteManager {
     journal: preflight::Journal,
-    offloads: offload::Paths,
     protection: withdrawal::Protection,
     local_verified: Option<serde_json::Value>,
     installed_suppress: bool,
@@ -74,7 +73,6 @@ impl RouteManager {
     pub fn new() -> Self {
         Self {
             journal: preflight::Journal::default(),
-            offloads: offload::Paths::default(),
             protection: Default::default(),
             local_verified: None,
             installed_suppress: false,
@@ -136,11 +134,12 @@ impl RouteManager {
         self.local_out_table
     }
 
-    fn lookup(&self, w: &WanConfig, args: &[&str]) -> Result<(), String> {
+    fn lookup(&self, w: &WanConfig, witness: Ipv4Addr, args: &[&str]) -> Result<(), String> {
         let src = self.source(w).ok_or("missing WAN source")?;
         let gw = self.resolved_gateway(w);
         let table = w.table_id;
-        let mut cmd = vec!["route", "get", "192.0.2.253"];
+        let dest = witness.to_string();
+        let mut cmd = vec!["route", "get", &dest];
         cmd.extend_from_slice(args);
         let out = snapshot::read_ip(&cmd)?;
         if snapshot::field(&out, "table").and_then(|s| s.parse().ok()) != Some(table)
@@ -179,6 +178,17 @@ impl RouteManager {
             .map_err(|e| ReadbackError("guard", e))?;
         let route_error = |e| ReadbackError("routes", e);
         let snap = Snapshot::read().map_err(route_error)?;
+        self.verify_snapshot(cfg, health, &snap)
+    }
+
+    fn verify_snapshot(
+        &self,
+        cfg: &LoadedConfig,
+        health: &[LinkState],
+        snap: &Snapshot,
+    ) -> Result<(), ReadbackError> {
+        let route_error = |e| ReadbackError("routes", e);
+        let witness = rules::witness(snap.witnesses, cfg);
         let rules = parse_rules(&snap.rules);
         if !rules.contains(&Rule::Suppress) {
             return Err(ReadbackError("rules", "missing suppression".into()));
@@ -225,19 +235,20 @@ impl RouteManager {
             )) {
                 return Err(route_error("missing default".into()));
             }
-            self.lookup(w, &["mark", &w.fwmark.to_string()])
+            let witness = *witness.as_ref().map_err(|e| route_error(e.clone()))?;
+            self.lookup(w, witness, &["mark", &w.fwmark.to_string()])
                 .map_err(route_error)?;
-            self.lookup(w, &["from", &src.to_string()])
+            self.lookup(w, witness, &["from", &src.to_string()])
                 .map_err(route_error)?;
             if self.local_out_table == Some(table) {
                 if !rules.contains(&Rule::Local(table)) {
                     return Err(ReadbackError("local_out", "local rule missing".into()));
                 }
-                self.lookup(w, &[])
+                self.lookup(w, witness, &[])
                     .map_err(|e| ReadbackError("local_out", e))?;
             }
         }
-        self.journal.verify(cfg, &snap).map_err(route_error)
+        self.journal.verify(cfg, snap).map_err(route_error)
     }
 
     pub fn resolved_gateway(&self, wan: &WanConfig) -> Option<Ipv4Addr> {
@@ -260,12 +271,33 @@ impl RouteManager {
 
     // Health changes, retirement retries and shutdown can precede or skip
     // normal reconciliation. Check the active selectors before any of them.
-    pub fn check_active(&self, _lock: &RouteLock, cfg: &LoadedConfig) -> Result<(), &'static str> {
+    pub fn check_active(
+        &self,
+        _lock: &RouteLock,
+        cfg: &LoadedConfig,
+        candidate: Option<&mut LoadedConfig>,
+    ) -> Result<(), &'static str> {
         let snap = Snapshot::read().map_err(|_| "route_snapshot_failed")?;
         self.journal.validate_selectors(cfg, &snap).map_err(|e| {
             eprintln!("campus-mwan: active route conflict: {e}");
             "route_preflight"
-        })
+        })?;
+        // Do not count a worker as retained just because the boot journal
+        // still has yesterday's address or gateway. This snapshot is read
+        // before the first mutation and resolution checks it again later.
+        if let Some(next) = candidate {
+            for w in &mut next.wans {
+                let iface = snap.interface(&w.dev);
+                let observed = (
+                    iface.and_then(|i| i.ip),
+                    w.gateway.or_else(|| iface.and_then(|i| i.gateway())),
+                );
+                if w.ifindex != ifindex(&w.dev) || w.resolved != Some(observed) {
+                    w.resolved = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn sync_routes(&mut self, _lock: &RouteLock, cfg: &LoadedConfig) -> RouteSyncResult {
@@ -486,7 +518,10 @@ impl RouteManager {
             true
         });
         self.journal = journal;
-        if !result || !Snapshot::read().is_ok_and(|s| self.journal.verify(cfg, &s).is_ok()) {
+        let Ok(live) = Snapshot::read() else {
+            return false;
+        };
+        if !result || self.journal.verify(cfg, &live).is_err() {
             return false;
         }
         let Some(target) = self.local_out_table else {
@@ -495,7 +530,17 @@ impl RouteManager {
         let Some(w) = cfg.wans.iter().find(|w| w.table_id == target) else {
             return false;
         };
-        if self.lookup(w, &[]).is_err() || w.ifindex.is_none() || ifindex(&w.dev) != w.ifindex {
+        let witness = match rules::witness(live.witnesses, cfg) {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("campus-mwan: {e}");
+                return false;
+            }
+        };
+        if self.lookup(w, witness, &[]).is_err()
+            || w.ifindex.is_none()
+            || ifindex(&w.dev) != w.ifindex
+        {
             return false;
         }
         if direct_uplink(&w.dev)
@@ -548,7 +593,6 @@ impl RouteManager {
         if !matches!(self.sync_routes(lock, &disabled), RouteSyncResult::Ready) {
             eprintln!("campus-mwan: route cleanup incomplete");
         } else {
-            self.offloads.shutdown(lock);
             if let Err(e) = self.protection.cleanup() {
                 eprintln!("campus-mwan: nft cleanup: {e}");
             }

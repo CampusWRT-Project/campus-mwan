@@ -1,4 +1,3 @@
-use super::offload::*;
 use super::*;
 
 fn policy() -> LoadedConfig {
@@ -114,7 +113,7 @@ fn foreign_table_and_protocol_collisions_are_read_only() {
     ] {
         let snap = Snapshot::parse(rules.to_owned(), routes, "");
         let mut cfg = policy();
-        cfg.client_rules.clear();
+        cfg.rules = Default::default();
         let result = manager.apply_snapshot(
             &cfg,
             snap,
@@ -137,46 +136,21 @@ fn foreign_table_and_protocol_collisions_are_read_only() {
 }
 
 #[test]
-fn offload_eviction_helpers_cover_flowtable_and_cached_ips() {
-    assert!(parse_effective_offload("selective_hw\n"));
-    assert!(parse_effective_offload("  selective_sw "));
-    assert!(!parse_effective_offload("none\n"));
-    assert!(!parse_effective_offload("passthrough"));
-    assert!(!parse_effective_offload(""));
-
-    assert!(nft_output_has_flowtable(
-        "table inet campusguard {\n\tflowtable cg_ft {\n\t}\n}\n"
-    ));
-    assert!(!nft_output_has_flowtable(
-        "table inet campusguard {\n\tchain forward {}\n}\n"
-    ));
-
-    let mut cfg = policy();
-    assert!(!should_flush_conntrack(Some(&cfg), || false));
-    assert!(should_flush_conntrack(Some(&cfg), || true));
-    cfg.flush_ct_on_fail = true;
-    assert!(should_flush_conntrack(Some(&cfg), || false));
-    assert!(should_flush_conntrack(Some(&cfg), || true));
-    assert!(!should_flush_conntrack(None, || false));
-    assert!(should_flush_conntrack(None, || true));
-
-    let ip1 = Ipv4Addr::new(10, 0, 0, 1);
-    let ip2 = Ipv4Addr::new(10, 0, 0, 2);
-    assert_eq!(candidate_flush_ips(None, Some(ip1)), vec![ip1]);
-    assert_eq!(candidate_flush_ips(Some(ip1), Some(ip1)), vec![ip1]);
-    assert_eq!(candidate_flush_ips(Some(ip2), Some(ip1)), vec![ip2, ip1]);
-    assert!(candidate_flush_ips(None, None).is_empty());
-
-    assert!(is_benign_conntrack_miss(
-        "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n"
-    ));
-    assert!(!is_benign_conntrack_miss("Operation not permitted"));
-    assert!(!is_benign_conntrack_miss(
-        "10 flow entries have been deleted."
-    ));
-    assert!(!is_benign_conntrack_miss(
-        "0 flow entries: permission denied"
-    ));
+fn secondary_owner_is_visible_in_every_order() {
+    let ips = [1, 2, 3].map(|n| Ipv4Addr::new(192, 0, 2, n));
+    for a in 0..3 {
+        for b in 0..3 {
+            if a == b {
+                continue;
+            }
+            let mut live = snapshot::Addresses::default();
+            live.observe("old", Some(1), ips[0]);
+            for i in [a, b, 3 - a - b] {
+                live.observe("other", Some(2), ips[i]);
+            }
+            assert!(!live.exclusive(1, ips[0]));
+        }
+    }
 }
 
 #[test]
@@ -190,4 +164,57 @@ fn lost_strict_path_can_retire_only_while_its_selectors_are_uncontested() {
     assert!(journal.validate_selectors(&cfg, &snap).is_err());
     snap = Snapshot::parse(String::new(), "default dev eth2 table 1000 proto 99", "");
     assert!(journal.validate_selectors(&cfg, &snap).is_err());
+}
+
+#[test]
+fn each_selector_and_foreign_readback_protect_retiring_table() {
+    let mut s = snapshot();
+    s.rules
+        .push_str("1100: from 192.0.2.9 lookup 1000\n1150: from all iif lo lookup 1000\n");
+    let old = BTreeSet::from([(0, 1000)]);
+    for pref in ["1000", "1100", "1150", "none"] {
+        for readback in [
+            "0: from all lookup 255\n",
+            "789: from all to 10.0.0.0/8 lookup 1000\n",
+            "",
+        ] {
+            let mut deletes = Vec::new();
+            let result = rules::retire_with(
+                &old,
+                &BTreeMap::new(),
+                &s,
+                &mut parse_rules(&s.rules),
+                &mut |args| {
+                    if args[0] == "route" {
+                        deletes.push(args.join(" "));
+                        return true;
+                    }
+                    args[3] != pref
+                },
+                || Ok(readback.into()),
+            );
+            let ok = pref == "none" && readback.starts_with("0:");
+            assert_eq!(result, ok);
+            if ok {
+                assert!(deletes.last().unwrap().contains("unreachable"));
+            } else {
+                assert!(deletes.is_empty());
+            }
+        }
+    }
+}
+#[test]
+fn witness_avoids_prefixes_peers_and_exhaustion() {
+    let cfg = policy();
+    let pool = snapshot::witnesses(
+        "192.0.2.253 dev eth1\n198.18.0.0/15 dev eth2\n198.51.100.253 table 1500 dev wg\n",
+    );
+    assert_eq!(
+        rules::witness(pool, &cfg).unwrap().to_string(),
+        "203.0.113.253"
+    );
+    assert_eq!(
+        rules::witness(snapshot::witnesses("192.0.0.0/2 dev x"), &cfg).unwrap_err(),
+        "no_default_witness"
+    );
 }

@@ -129,6 +129,10 @@ _write_wan_entry() {
 	fi
 
 	config_get weight "$cfg" weight "1"
+	_mwan_uints "$weight" && [ "$weight" -ge 1 ] && [ "$weight" -le 100 ] || {
+		MWAN_POLICY_ERROR=1
+		return 1
+	}
 	config_get metric "$cfg" metric "$((10 + MWAN_WAN_IDX * 10))"
 	config_get line_id "$cfg" line_id "$cfg"
 	case "$line_id" in ""|*[!A-Za-z0-9._-]*) MWAN_POLICY_ERROR=1; return 1 ;; esac
@@ -304,7 +308,7 @@ _mwan_private_dir() {
 }
 
 mwan_generate_policy() (
-	local enabled mode sticky_mode sticky_timeout_s preserve_mark manage_routes symmetric_return flush_ct_on_fail
+	local surplus_trim enabled mode sticky_mode sticky_timeout_s preserve_mark manage_routes symmetric_return flush_ct_on_fail
 	local lan_ip lan_mask lan_subnet prefix
 
 	config_load campusmwan || return 1
@@ -312,6 +316,7 @@ mwan_generate_policy() (
 	config_get mode main mode "failover"
 	config_get sticky_mode main sticky_mode "dst"
 	config_get sticky_timeout_s main sticky_timeout_s "600"
+	_mwan_bool surplus_trim main surplus_trim 0 || return 1
 	_mwan_bool preserve_mark main preserve_mark 0 || return 1
 	_mwan_bool symmetric_return main symmetric_return 0 || return 1
 	_mwan_bool manage_routes main manage_routes 1 || return 1
@@ -353,6 +358,7 @@ mwan_generate_policy() (
 		printf 'sticky_timeout_s=%s\n' "$sticky_timeout_s"
 		printf 'lan_ip=%s\n' "$(_sanitize_token "$lan_ip")"
 		printf 'lan_mask=%s\n' "$(_sanitize_token "$lan_mask")"
+		printf 'surplus_trim=%s\n' "$surplus_trim"
 		printf 'preserve_mark=%s\n' "$preserve_mark"
 		printf 'symmetric_return=%s\n' "$symmetric_return"
 		printf 'manage_routes=%s\n' "$manage_routes"
@@ -366,7 +372,7 @@ mwan_generate_policy() (
 	[ "$MWAN_POLICY_ERROR" = 0 ] && [ "$MWAN_WAN_IDX" -gt 0 ] || return 1
 	# Use the daemon's boot-bound limits.mwan_lines check before replacing policy.
 	export CAMPUSWRT_BUDGET_FILE
-	"$MWAN_BIN" --check-policy --config "$MWAN_POLICY_TMP" >/dev/null || return 1
+	"$MWAN_BIN" --check-policy --managed --iface "${iface:-br-lan}" --stats-file "$MWAN_DIR/mwan_stats.json" --config "$MWAN_POLICY_TMP" >/dev/null || return 1
 	mv -f "$MWAN_POLICY_TMP" "$MWAN_POLICY" || return 1
 	trap - EXIT
 )
@@ -416,7 +422,7 @@ start_service() {
 	procd_open_instance "mwan"
 	procd_set_param env "CAMPUSWRT_BUDGET_FILE=$CAMPUSWRT_BUDGET_FILE" "CAMPUSWRT_LOCK_DIR=$CAMPUSWRT_LOCK_DIR"
 	procd_set_param command "$MWAN_BIN" \
-		--ebpf "$MWAN_EBPF" \
+		--managed --ebpf "$MWAN_EBPF" \
 		--iface "$iface" \
 		--config "$MWAN_POLICY" \
 		--stats-file "$MWAN_STATS" \

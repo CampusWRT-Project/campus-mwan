@@ -1,13 +1,16 @@
 """Live TCX, nft and route assertions. Requires root, iproute2 and bpftool."""
+
 import json
 import os
-from pathlib import Path
+import resource
 import signal
 import struct
 import subprocess as sp
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
 BIN = os.environ.get("MWAN_BIN", BASE / "target/release/mwan-core")
@@ -235,12 +238,108 @@ def check_renewal():
         time.sleep(11)
         age = clock() - frozen["verified_ms"]
         assert frozen == receipt() and age > 10000
-        assert sp.run(["ip", "netns", "exec", names["r"], *ack], timeout=5).returncode == 1
+        assert sp.run(["ip", "netns", "exec", names["r"], *ack], check=False, timeout=5).returncode == 1
         print(f"SIGSTOP: unchanged receipt aged to {age} ms, --check-receipt refused.")
     finally:
         daemon.send_signal(signal.SIGCONT)
     wait("resumed readback", lambda: receipt()["ready"] and receipt()["verified_ms"] > frozen["verified_ms"])
     run("r", *ack)
+
+
+def check_fd_reload():
+    reload(policy(probe=True))
+    wait("active worker", lambda: stats()["wans"][0].get("rtt_sample"))
+    before = stats()
+    task = Path(f"/proc/{daemon.pid}/task")
+
+    def workers():
+        return {d.name for d in task.iterdir() if (d / "comm").read_text().startswith("mwan-probe-")}
+
+    live = workers()
+    assert len(live) == 1
+    old = resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE)
+    try:
+        resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, (41, old[1]))
+        config.write_text(policy(probe=True).replace("300 160", "350 160"))
+        daemon.send_signal(signal.SIGHUP)
+        wait("FD rejection", lambda: receipt()["code"] == "probe_fd_budget")
+        assert receipt()["phase"] == "rejected"
+        assert receipt()["applied_generation"] == before["applied_generation"]
+        seq = stats()["health_seq"]
+        wait("old worker still publishing", lambda: stats()["health_seq"] > seq)
+        row = stats()["wans"][0]
+        assert workers() == live and row["up"]
+        assert row["rtt_sample"]["worker_generation"] == before["wans"][0]["rtt_sample"]["worker_generation"]
+        print("RLIMIT_NOFILE 41 refused replacement, retained live thread", sorted(live),
+              "and applied generation", before["applied_generation"])
+    finally:
+        resource.prlimit(daemon.pid, resource.RLIMIT_NOFILE, old)
+    reload(policy())
+
+
+def check_pressure():
+    # Only the writer directory is on the small mount. Keep the policy, grant
+    # and commands on the normal filesystem so failure is specific to publication.
+    sentinel = root / "foreign"
+    sentinel.write_bytes(b"untouched")
+    for kind, spare in [("blocks", 10), ("inodes", 3)]:
+        info = os.statvfs(root)
+        assert info.f_frsize == 4096 and stats()["omitted"] == 0
+        fillers = []
+
+        def fill(remaining, *, kind=kind, block_size=info.f_frsize, fillers=fillers):
+            if kind == "blocks":
+                path = root / f"blocks-{remaining}"
+                with path.open("xb") as f:
+                    os.posix_fallocate(f.fileno(), 0, (os.statvfs(root).f_bavail - remaining) * block_size)
+                fillers.append(path)
+                assert os.statvfs(root).f_bavail == remaining
+            else:
+                while os.statvfs(root).f_favail > remaining:
+                    path = root / f"inode-{len(fillers)}"
+                    path.touch(exist_ok=False)
+                    fillers.append(path)
+                assert os.statvfs(root).f_favail == remaining
+
+        # Both snapshots fit one block here. Four temporary inodes and eleven
+        # blocks (including metadata) admit detail even below the old 84 KiB.
+        assert (root / "stats.json").stat().st_size <= info.f_frsize
+        fill(spare + 1)
+        seq = stats()["seq"]
+        wait("exact replacement margin", lambda seq=seq: stats()["seq"] > seq)
+        assert stats()["omitted"] == 0
+        fill(spare)
+        wait("compact stats", lambda: stats()["omitted"] > 0)
+        prior = receipt()["verified_ms"]
+        journal = root / "line-slots.json"
+        old_inode = journal.stat().st_ino
+        compact = reload(policy(weight=2 if kind == "blocks" else 3))
+        assert compact["omitted"] > 0 and compact["validity"]["topology"]
+        assert "pkts" not in compact["wans"][0] and "pkts" in compact["wans"][0]["counters_u64"]
+        assert receipt()["verified_ms"] > prior and len(json.loads(journal.read_text())["slots"]) == 2
+        assert journal.stat().st_ino != old_inode
+        print(kind, "full at", spare + 1, "compact at", spare, "omitted", compact["omitted"],
+              "receipt and journal replaced")
+
+        fill(0)
+        frozen = receipt()
+        seq = stats()["seq"]
+        # Cross the actual renewal interval and the consumer's ten-second expiry.
+        while time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 - frozen["verified_ms"] <= 10000:
+            assert daemon.poll() is None and stats()["seq"] == seq and receipt() == frozen
+            time.sleep(.1)
+        ack = [BIN, "--stats-file", root / "stats.json", "--check-receipt", frozen["request_id"]]
+        assert sp.run(ack, check=False, timeout=5).returncode == 1
+        for path in fillers:
+            path.unlink()
+        wait("renewal after ENOSPC", lambda seq=seq, verified_ms=frozen["verified_ms"]: (
+            receipt()["ready"] and receipt()["verified_ms"] > verified_ms
+            and stats()["seq"] > seq and stats()["omitted"] == 0
+        ))
+        run(None, *ack)
+        assert sentinel.read_bytes() == b"untouched"
+        print(kind, "exhausted, unchanged seq", seq, "and verified_ms", frozen["verified_ms"],
+              "expired, then recovered")
 
 
 def check_sparse():
@@ -267,7 +366,10 @@ def check_sparse():
     assert "0x8000000/0xfc000000 lookup 1001" in ip("r", "rule", "show")
     assert "dev wan2" in ip("r", "route", "get", PEER, "mark", "0x08000000")
     for src in (LAN + ".3", LAN + ".4"):
-        query = dict(generation=1, family=4, src=src, dst=PEER, protocol=17, sport=22000, dport=7777)
+        query = {
+            "generation": 1, "family": 4, "src": src, "dst": PEER,
+            "protocol": 17, "sport": 22000, "dport": 7777,
+        }
         answer = json.loads(run("r", BIN, "--stats-file", root/"stats.json",
                                 "--explain-selection", json.dumps(query)))
         assert answer["simulated_slot"] == 1 and answer["table"] == 1001
@@ -333,9 +435,14 @@ def check_paths():
     local = changed["local_out"]
     route = ip("r", "route", "get", "192.0.2.253").split()
     index = int(ip("r", "-o", "link", "show", "wan1").split(":")[0])
-    assert local == dict(slot=0, table=int(route[route.index("table")+1]), ifindex=index,
-                         source=route[route.index("src")+1], gateway=route[route.index("via")+1],
-                         path_epoch=value[2]+1)
+    assert local == {
+        "slot": 0,
+        "table": int(route[route.index("table") + 1]),
+        "ifindex": index,
+        "source": route[route.index("src") + 1],
+        "gateway": route[route.index("via") + 1],
+        "path_epoch": value[2] + 1,
+    }
     assert local["gateway"] == "10.18.1.254"
     assert sticky()[key][2] == value[2]
     misses = changed["global"]["sticky_misses"]
@@ -469,25 +576,41 @@ def check_staging():
     print("Inactive config frozen after stale keys retired. Failed partial stage kept selector", original)
 
 
-with tempfile.TemporaryDirectory() as directory:
+with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
     root = Path(directory)
     config = root / "policy"
     maps = {}
     lease = root / "owner-lease.json"
     os.environ.update(CAMPUSWRT_OWNER_LEASE=str(lease), CAMPUSWRT_LOCK_DIR=str(root/"locks"),
                       CAMPUSWRT_BUDGET_FILE=str(root/"budget"))
-    lease.write_text(json.dumps(dict(schema_version=1, boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                                     owner_generation=71, owner="mwan", phase="active")))
+    lease.write_text(json.dumps({
+        "schema_version": 1,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "owner_generation": 71,
+        "owner": "mwan",
+        "phase": "active",
+    }))
     config.write_text(policy())
+    if sys.argv[1:] == ["--pressure"]:
+        root = root / "publication"
+        root.mkdir(mode=0o700)
+        run(None, "mount", "-t", "tmpfs", "-o", "size=1M,nr_inodes=64,mode=0700,nodev,nosuid", "tmpfs", root)
+        cleanup.callback(run, None, "umount", root)
     try:
         setup()
         command = [BIN, "--iface", "lan", "--config", config, "--stats-file", root/"stats.json", "--stats-interval-ms", "200"]
         if sys.argv[1:] == ["--sparse"]:
             check_sparse()
             raise SystemExit(0)
+        if sys.argv[1:] == ["--pressure"]:
+            daemon = spawn("r", *command, "--ebpf", ELF)
+            wait("start", lambda: receipt()["ready"] and stats()["local_out"])
+            check_fd_reload()
+            check_pressure()
+            raise SystemExit(0)
         if len(sys.argv) > 1:
             old = sp.run(["ip", "netns", "exec", names["r"], *command, "--ebpf", sys.argv[1]],
-                         text=True, capture_output=True, timeout=10)
+                         text=True, capture_output=True, check=False, timeout=10)
             assert old.returncode and "untrusted classifier identity" in old.stderr, old
             print("Old ABI rejected.")
         daemon = spawn("r", *command, "--ebpf", ELF)

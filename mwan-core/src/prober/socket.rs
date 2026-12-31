@@ -399,6 +399,28 @@ impl Attempt {
     }
 }
 
+// Count only successfully opened, still-owned sockets. The count is
+// decremented before each descriptor closes, so overlap checks stay conservative.
+static OPEN: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+struct Token;
+impl Token {
+    fn acquire() -> Self {
+        *OPEN.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self
+    }
+}
+impl Drop for Token {
+    fn drop(&mut self) {
+        *OPEN.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
+}
+pub(super) fn nonprobe_fds() -> io::Result<usize> {
+    let active = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let count =
+        std::fs::read_dir("/proc/self/fd")?.try_fold(0usize, |n, item| item.map(|_| n + 1))?;
+    Ok(count.saturating_sub(*active + 1))
+}
+
 pub(super) struct Round<'a> {
     wan: &'a WanConfig,
     pub transport: bool,
@@ -408,11 +430,25 @@ pub(super) struct Round<'a> {
     ident: u16,
     seq: u16,
     start: Instant,
-    active: Vec<(Attempt, Instant)>,
+    winner: Option<u8>,
+    active: Vec<(Token, Attempt, Instant, u8)>,
     polls: Vec<libc::pollfd>,
 }
 
 impl<'a> Round<'a> {
+    pub(super) fn positive(
+        &self,
+        collected: Instant,
+        generation: u32,
+        raw_us: u32,
+    ) -> Option<super::Sample> {
+        self.winner.map(|target| super::Sample {
+            raw_us,
+            collected,
+            generation,
+            target,
+        })
+    }
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
@@ -422,6 +458,7 @@ impl<'a> Round<'a> {
             ident,
             seq,
             start,
+            winner: None,
             active: Vec::new(),
             transport: false,
             portals: 0,
@@ -439,7 +476,7 @@ impl super::ProbeRound for Round<'_> {
     fn pending(&self) -> bool {
         !self.active.is_empty()
     }
-    fn launch(&mut self, target: &str) {
+    fn launch(&mut self, index: usize, target: &str) {
         let started = Instant::now();
         if let Some(attempt) = Attempt::start(self.wan, target, self.ident, self.seq) {
             // Bound descriptors even for a hand-written, oversized target list.
@@ -448,7 +485,8 @@ impl super::ProbeRound for Round<'_> {
             if self.active.len() == MAX_ACTIVE {
                 self.active.remove(1);
             }
-            self.active.push((attempt, started));
+            self.active
+                .push((Token::acquire(), attempt, started, index as u8));
             self.launched += 1;
         } else {
             self.local_error = true
@@ -457,7 +495,7 @@ impl super::ProbeRound for Round<'_> {
     fn wait(&mut self, timeout: Duration) -> Option<u32> {
         self.polls.clear();
         self.polls
-            .extend(self.active.iter().map(|(a, _)| a.pollfd()));
+            .extend(self.active.iter().map(|(_, a, ..)| a.pollfd()));
         // SAFETY: polls owns exactly len initialized writable pollfd entries;
         // all referenced descriptors remain live until poll returns.
         let ready = unsafe {
@@ -476,7 +514,7 @@ impl super::ProbeRound for Round<'_> {
         }
         let mut result = None;
         let mut events = self.polls.iter();
-        self.active.retain_mut(|(attempt, started)| {
+        self.active.retain_mut(|(_, attempt, started, index)| {
             let Some(pfd) = events.next() else {
                 return false;
             };
@@ -493,6 +531,7 @@ impl super::ProbeRound for Round<'_> {
                 &mut self.transport,
             ) {
                 Ok(true) => {
+                    self.winner = Some(*index);
                     result = Some(started.elapsed().as_micros().max(1) as u32);
                     false
                 }

@@ -17,6 +17,8 @@ use crate::prober::LinkState;
 #[derive(Clone, Debug)]
 pub struct WanRuntimeState {
     pub state: LinkState,
+    pub barrier: Option<Fall>,
+    pub positive: Option<crate::prober::Sample>,
     pub rtt_us: u32,
     pub loss_pct: f64,
     pub last_change: Instant,
@@ -26,10 +28,56 @@ pub struct WanRuntimeState {
     pub cancelled: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fall {
+    line: Box<str>,
+    slot: u32,
+    epoch: u32,
+    index: Option<u32>,
+    operation: Box<str>,
+}
+impl Fall {
+    fn capture(w: &crate::config::WanConfig, operation: &str) -> Self {
+        Self {
+            line: w.line_id.as_str().into(),
+            slot: w.slot,
+            epoch: w.path_epoch,
+            index: w.ifindex,
+            operation: operation.into(),
+        }
+    }
+}
+
 impl WanRuntimeState {
+    pub fn latch(&mut self, w: &crate::config::WanConfig, op: &str) {
+        self.barrier = Some(Fall::capture(w, op));
+    }
+    pub fn acknowledge(&mut self, w: &crate::config::WanConfig, op: &str) -> bool {
+        if self
+            .barrier
+            .as_ref()
+            .is_some_and(|old| *old == Fall::capture(w, op))
+        {
+            self.barrier = None;
+            return true;
+        }
+        false
+    }
+    pub fn expire(&mut self, w: &crate::config::WanConfig, now: Instant) {
+        if self.expiry(w).is_some_and(|at| now >= at) {
+            self.positive = None;
+            self.rtt_us = 0;
+        }
+    }
+    pub fn expiry(&self, w: &crate::config::WanConfig) -> Option<Instant> {
+        self.positive
+            .map(|s| s.collected + crate::prober::freshness(w))
+    }
     pub fn new(state: LinkState) -> Self {
         Self {
             state,
+            barrier: None,
+            positive: None,
             rtt_us: 0,
             loss_pct: 0.0,
             last_change: Instant::now(),
@@ -222,6 +270,10 @@ impl StatsExporter {
                 "group_id":c.map(|c|&c.group),"dl_Bps":c.map(|c|c.down),"ul_Bps":c.map(|c|c.up),
                 "counter_id":w.ifindex.map(|i|format!("driver:{i}")),"layer":"driver"});
             merge(row, info)?;
+            row["withdrawal_pending"] = json!(rt.barrier.is_some());
+            if let Some(s) = rt.positive {
+                row["rtt_sample"] = json!({"age_ms":s.collected.elapsed().as_millis() as u64,"worker_generation":s.generation,"target_index":s.target,"raw_us":s.raw_us});
+            }
             counters(row, &["pkts", "bytes", "sticky_hits", "failover_reroutes"]);
             for (key, valid) in [("dev_rx_bytes", "rx_valid"), ("dev_tx_bytes", "tx_valid")] {
                 row["counters_u64"][key] = json!(row[key]
@@ -263,7 +315,7 @@ impl StatsExporter {
             "withdrawal":cfg.wans.iter().map(|w|json!({"slot":w.slot,"state":obs.routes.withdrawal(w.slot)})).collect::<Vec<_>>(),"retirement":obs.retirement.results(),"groups":groups.into_values().collect::<Vec<_>>(),
             "classifier_family":"ipv4","non_initial_fragment_ports":false});
         merge(&mut value, metadata)?;
-        if let Err(e) = receipt::publish(path, &value, 65536) {
+        if let Err(e) = publish_stats(path, &mut value) {
             self.errors = self.errors.saturating_add(1);
             return Err(format!("publish stats: {e}"));
         }
@@ -453,6 +505,56 @@ impl StatsExporter {
 
         json
     }
+}
+
+fn publish_stats(path: &Path, value: &mut Value) -> io::Result<()> {
+    const LIMIT: usize = 65536;
+    let detail = serde_json::to_vec(value)?;
+    // Keep identity, path, local-out and consumer validity fields. Statistics
+    // can omit duplicate numeric counters and presentation-only detail.
+    let mut omitted = 0;
+    if let Some(rows) = value["wans"].as_array_mut() {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            for key in [
+                "last_change_ago_s",
+                "pkts",
+                "bytes",
+                "bps",
+                "pps",
+                "dev_rx_bytes",
+                "dev_tx_bytes",
+                "dev_rx_bps",
+                "dev_tx_bps",
+                "sticky_hits",
+                "failover_reroutes",
+                "cancelled_alternates",
+                "quality",
+            ] {
+                omitted += usize::from(row.remove(key).is_some());
+            }
+        }
+    }
+    if let Some(records) = value["retirement"].as_array_mut() {
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            record.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "slot" | "path_epoch" | "reason" | "scope" | "ct" | "confirmed"
+                )
+            });
+        }
+    }
+    value["omitted"] = json!(omitted);
+    let required = serde_json::to_vec(value)?;
+    if detail.len() <= LIMIT && receipt::detail_space(path, required.len(), detail.len()) {
+        match receipt::publish_bytes(path, &detail, LIMIT) {
+            // A concurrent writer can consume the sampled space. Retry only
+            // the compact form of this same observation, with unchanged timestamps.
+            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {}
+            result => return result,
+        }
+    }
+    receipt::publish_bytes(path, &required, LIMIT)
 }
 
 fn merge(row: &mut Value, extra: Value) -> Result<(), String> {
@@ -646,7 +748,7 @@ mod tests {
     fn stats_publication_reports_an_unusable_parent() {
         // A regular file cannot be used as a directory. This fails before any write.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/stats.json");
-        assert!(receipt::publish(&path, &json!({}), 65536).is_err());
+        assert!(publish_stats(&path, &mut json!({})).is_err());
     }
     #[test]
     fn decimal_u64_preserves_boundaries_and_null() {

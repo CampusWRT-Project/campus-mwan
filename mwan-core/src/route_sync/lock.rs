@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 /// A route transaction owns both descriptors, released in reverse order.
 pub struct RouteLock {
     _route: File,
+    generation: Option<u32>,
     _owner: File,
 }
 
@@ -33,6 +34,7 @@ impl RouteLock {
         let route = exclusive(&dir.join("campusmwan-route.lock"))?;
         Ok(Self {
             _route: route,
+            generation: None,
             _owner: owner,
         })
     }
@@ -59,10 +61,20 @@ impl RouteLock {
         cfg: &super::LoadedConfig,
         op: &mut crate::receipt::Operations,
     ) -> Result<Self, &'static str> {
-        let lock = Self::lock_pair()?;
+        let mut lock = Self::lock_pair()?;
         op.check_grant(super::lease::check)?;
+        lock.generation = op.grant();
         crate::config::check_budget(cfg, &op.boot)?;
         Ok(lock)
+    }
+
+    pub(super) fn revalidate_grant(&self, boot: &str) -> Result<Option<u32>, &'static str> {
+        let mut generation = self.generation;
+        super::lease::check(boot, &mut generation)?;
+        if generation != self.generation {
+            return Err("owner_changed");
+        }
+        Ok(generation)
     }
 
     fn lock_pair() -> Result<Self, &'static str> {

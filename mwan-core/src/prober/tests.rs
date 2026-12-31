@@ -61,7 +61,7 @@ impl ProbeRound for FakeRound<'_> {
     fn pending(&self) -> bool {
         !self.attempts.is_empty()
     }
-    fn launch(&mut self, target: &str) {
+    fn launch(&mut self, _index: usize, target: &str) {
         self.attempts.push(target.to_owned());
         if self.responds == Some(target) {
             self.due = Some(self.elapsed + Duration::from_millis(self.delay_ms.unwrap_or(20)));
@@ -206,6 +206,7 @@ fn recovery_gives_slow_alternates_the_full_deadline_in_either_order() {
 
 fn idle_worker() -> Worker {
     Worker {
+        launch: Arc::new(AtomicU32::new(0)),
         stop: Arc::new(AtomicBool::new(false)),
         pending: Arc::new(Pending::default()),
         handle: None,
@@ -223,7 +224,7 @@ fn spawn_failure_excludes_only_failed_slot_and_retries_from_down() {
         .collect();
     wans[3].probe_mode = ProbeMode::None;
     let mut manager = ProberManager::default().prepare_with(
-        &[],
+        (&[], Reuse::new(&[])),
         &wans,
         &[LinkState::Up; 4],
         Duration::ZERO,
@@ -281,6 +282,8 @@ fn unchanged_reload_keeps_worker_history_and_pending_edges() {
         for sample in commands {
             sm.record(sample);
             let update = HealthUpdate {
+                generation: 0,
+                positive: None,
                 service: "unmeasured",
                 link: "unknown",
                 cancelled: 0,
@@ -302,7 +305,7 @@ fn unchanged_reload_keeps_worker_history_and_pending_edges() {
         rx.recv().unwrap();
     }
     let new = old.prepare_with(
-        &original,
+        (&original, Reuse::new(&original)),
         &replay,
         &[LinkState::Up],
         Duration::ZERO,
@@ -335,6 +338,8 @@ fn saturated_queue_can_stop_and_preserves_queued_transition() {
     let queue = Pending::default();
     let stop = AtomicBool::new(false);
     let update = HealthUpdate {
+        generation: 0,
+        positive: None,
         service: "unmeasured",
         link: "unknown",
         cancelled: 0,
@@ -382,4 +387,319 @@ fn service_windows_ignore_cancellation_and_recover() {
         s.observe(Window::Adverse(0));
     }
     assert_eq!(s.quarantined, Some("unavailable"));
+}
+
+#[test]
+fn sparse_worker_and_down_edge_survive_index_shift_and_reject_early_round() {
+    let mut pair = [test_wan(), test_wan()];
+    pair[1].slot = 23;
+    pair[1].line_id = "last".into();
+    let manager = ProberManager {
+        slots: vec![Slot::Unprobed, Slot::Running(Arc::new(idle_worker()))],
+    };
+    let next = manager.prepare_with(
+        (&pair, Reuse::new(&pair)),
+        &pair[1..],
+        &[LinkState::Down],
+        Duration::ZERO,
+        |_, _| panic!("respawned"),
+    );
+    let Slot::Running(worker) = &manager.slots[1] else {
+        panic!()
+    };
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let mut event = HealthUpdate {
+        service: "unmeasured",
+        link: "down",
+        cancelled: 0,
+        slot: 23,
+        state: LinkState::Down,
+        rtt_us: 0,
+        loss_pct: 100.,
+        generation: 0,
+        positive: None,
+    };
+    assert!(publish(&worker.pending, &tx, event.clone(), &worker.stop));
+    assert_eq!(next.drain()[0].state, LinkState::Down);
+    next.acknowledge(0);
+    event.state = LinkState::Up;
+    assert!(publish(&worker.pending, &tx, event.clone(), &worker.stop));
+    assert!(next.drain().is_empty());
+    event.generation = worker.launch.load(Ordering::Acquire);
+    assert!(publish(&worker.pending, &tx, event, &worker.stop));
+    assert_eq!(next.drain()[0].state, LinkState::Up);
+}
+
+#[test]
+fn expires_at_boundary_and_reseeds_without_impact_on_transport() {
+    let mut sm = HealthStateMachine::new(LinkState::Up, 2, 2);
+    let now = Instant::now();
+    let age = freshness(&test_wan());
+    let mut stamp = Some(Sample {
+        collected: now,
+        target: 1,
+        raw_us: 5000,
+        generation: 5,
+    });
+    sm.record(Some(5000));
+    for _ in 0..10 {
+        sm.record(Some(0));
+    }
+    sm.expire(&mut stamp, now + age - Duration::from_nanos(1), age);
+    assert_eq!(sm.rtt_us(), 5000);
+    sm.expire(&mut stamp, now + age, age);
+    assert_eq!(sm.rtt_us(), 0);
+    assert!(sm.state.is_up());
+    sm.record(Some(60000));
+    assert_eq!(sm.rtt_us(), 60000);
+}
+#[test]
+fn peak_counts_retained_once_and_each_changed_worker_twice() {
+    let mut a = test_wan();
+    a.targets = vec!["192.0.2.1".into(); 16];
+    let old = [a.clone()];
+    assert_eq!(peak(&old, &old), 16);
+    a.path_epoch += 1;
+    assert_eq!(peak(&old, &[a]), 32);
+}
+
+fn health_event(
+    sm: &HealthStateMachine,
+    generation: u32,
+    positive: Option<Sample>,
+) -> HealthUpdate {
+    HealthUpdate {
+        generation,
+        positive,
+        service: "transport_only",
+        cancelled: 0,
+        link: if sm.state.is_up() { "up" } else { "down" },
+        slot: 0,
+        state: sm.state,
+        rtt_us: sm.rtt_us(),
+        loss_pct: sm.loss_pct(),
+    }
+}
+
+#[test]
+fn collapsed_fall_waits_for_verified_withdrawal_and_fresh_rise() {
+    use crate::control::{commit_health, drain_health, health_snapshot, ReloadState};
+    use crate::{RouteManager, WanRuntimeState};
+
+    let mut cfg =
+        crate::config::parse_config_str("wan w lo 1 10 1000 tcp 192.0.2.1 2000 1000 1 2 192.0.2.1")
+            .unwrap();
+    let routes = RouteManager::probe_only_fixture(&mut cfg);
+    let mut runtime = [WanRuntimeState::new(LinkState::Up)];
+    let mut reload = ReloadState::default();
+    let worker = Arc::new(idle_worker());
+    let manager = ProberManager {
+        slots: vec![Slot::Running(Arc::clone(&worker))],
+    };
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let send = |event| assert!(publish(&worker.pending, &tx, event, &worker.stop));
+    let drain = |rt: &mut [WanRuntimeState], reload: &mut ReloadState| {
+        drain_health(&manager, &routes, &cfg, rt, reload, "active")
+    };
+    let mut sm = HealthStateMachine::new(LinkState::Up, 1, 2);
+    let mut generation = worker.launch.load(Ordering::Acquire);
+    let mut positive = None;
+    let mut round = |sample| {
+        sm.begin_round(
+            &mut generation,
+            worker.launch.load(Ordering::Acquire),
+            &mut positive,
+        );
+        sm.record(sample);
+        if let Some(raw_us) = sample {
+            positive = Some(Sample {
+                collected: Instant::now(),
+                raw_us,
+                generation,
+                target: 0,
+            });
+        }
+        health_event(&sm, generation, positive)
+    };
+    // The manager is blocked while the worker falls and completes a full rise.
+    send(round(None));
+    assert_eq!(round(Some(5000)).state, LinkState::Down);
+    let rise = round(Some(9000));
+    assert_eq!(rise.state, LinkState::Up);
+    send(rise);
+    assert!(manager.pending_fall(&[(true, 0)]));
+    assert!(drain(&mut runtime, &mut reload));
+    assert_eq!(reload.health_seq, 1);
+    assert_eq!(health_snapshot(&runtime), [(false, 0)]);
+    assert!(runtime[0].barrier.is_some() && runtime[0].positive.is_none());
+
+    let verify = |rt: &mut [WanRuntimeState], dump: &str| {
+        commit_health(&manager, &cfg, rt, "active", |states| {
+            routes.verify_fixture(&cfg, &[states[0].state], dump)
+        })
+    };
+    let withdrawn = concat!(
+        "unreachable default table 1000 proto 242 metric 65535\n",
+        "192.0.2.1 dev lo table 1000 proto 242 scope link src 192.0.2.2\n",
+    );
+    let stale = format!("{withdrawn}default via 192.0.2.1 dev lo table 1000 proto 242 onlink\n");
+    let failure = verify(&mut runtime, &stale).unwrap_err();
+    assert_eq!(failure, "withdrawn WAN has a default");
+    reload.degraded(failure);
+    assert!(reload.needs_repair());
+    send(round(Some(11000)));
+    assert!(!drain(&mut runtime, &mut reload));
+    assert_eq!(health_snapshot(&runtime), [(false, 0)]);
+    assert!(runtime[0].barrier.is_some());
+    assert_eq!(worker.launch.load(Ordering::Acquire), 0);
+    let in_flight = round(Some(12000));
+    reload.finish_repair(verify(&mut runtime, withdrawn));
+    assert!(!reload.needs_repair() && runtime[0].barrier.is_none());
+    assert_ne!(worker.launch.load(Ordering::Acquire), in_flight.generation);
+    send(in_flight);
+    assert!(!drain(&mut runtime, &mut reload));
+    assert_eq!(reload.health_seq, 1);
+    assert_eq!(health_snapshot(&runtime), [(false, 0)]);
+    send(round(Some(60000)));
+    assert!(!drain(&mut runtime, &mut reload));
+    assert_eq!(health_snapshot(&runtime), [(false, 60000)]);
+    send(round(Some(60000)));
+    assert!(drain(&mut runtime, &mut reload));
+    assert_eq!(health_snapshot(&runtime), [(true, 60000)]);
+}
+
+#[test]
+fn silent_manager_wakes_at_sample_expiry_and_reseeds() {
+    use crate::control::{apply_health_update, current_health, wait_health, ReloadState};
+    use crate::{RouteManager, WanRuntimeState};
+    let cfg = crate::config::parse_config_str(
+        "manage_routes=0\nwan w eth1 1 10 1000 tcp 192.0.2.1,192.0.2.2 300 160 2 2 -",
+    )
+    .unwrap();
+    let mut runtime = [WanRuntimeState::new(LinkState::Up)];
+    let mut reload = ReloadState::default();
+    let routes = RouteManager::new();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let age = freshness(&cfg.wans[0]);
+    let now = Instant::now();
+    let mut sm = HealthStateMachine::new(LinkState::Up, 2, 2);
+    sm.record(Some(5000));
+    let mut last = Some(Sample {
+        collected: now - age,
+        raw_us: 5000,
+        generation: 3,
+        target: 0,
+    });
+    runtime[0].positive = last;
+    runtime[0].rtt_us = sm.rtt_us();
+    assert_eq!(
+        current_health(&mut runtime, &cfg.wans, now - Duration::from_nanos(1)),
+        [(true, 5000)]
+    );
+    assert!(wait_health(
+        &rx,
+        &runtime,
+        &cfg.wans,
+        Duration::from_millis(100)
+    ));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(current_health(&mut runtime, &cfg.wans, now), [(true, 0)]);
+    assert!(runtime[0].positive.is_none());
+    assert!(!wait_health(&rx, &runtime, &cfg.wans, Duration::ZERO));
+    assert_eq!(reload.health_seq, 0);
+    sm.expire(&mut last, now, age);
+    sm.record(Some(60000));
+    let new = Sample {
+        collected: Instant::now(),
+        raw_us: 60000,
+        generation: 3,
+        target: 1,
+    };
+    let mut changed = false;
+    apply_health_update(
+        &routes,
+        &cfg,
+        &mut runtime,
+        health_event(&sm, 3, Some(new)),
+        &mut changed,
+        (&mut reload, "active"),
+    );
+    assert!(!changed);
+    assert_eq!(
+        current_health(&mut runtime, &cfg.wans, Instant::now()),
+        [(true, 60000)]
+    );
+    assert_eq!(runtime[0].positive.unwrap().target, 1);
+    drop(tx);
+}
+
+#[test]
+fn live_nofile_refusal_keeps_running_worker_generation() {
+    // RLIMIT_NOFILE is process-wide. Never lower it in the parallel test runner.
+    const CHILD: &str = "MWAN_NOFILE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "prober::tests::live_nofile_refusal_keeps_running_worker_generation",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CAMPUSWRT_BUDGET_FILE", "/nonexistent/mwan-budget")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut old = [test_wan()];
+    // Local binding failure exercises a real worker without external traffic.
+    old[0].dev = "mwan-absent".into();
+    old[0].interval_ms = 100;
+    old[0].timeout_ms = 50;
+    let manager = ProberManager::default().prepare(
+        (&[], Reuse::new(&[])),
+        &old,
+        &[LinkState::Up],
+        &tx,
+        Duration::ZERO,
+    );
+    let Slot::Running(worker) = &manager.slots[0] else {
+        panic!("worker failed")
+    };
+    let generation = worker.launch.load(Ordering::Acquire);
+    let handle = worker.handle.as_ref().unwrap();
+    let tid = handle.thread().id();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(manager.drain()[0].generation, generation);
+    let mut replacement = old.clone();
+    replacement[0].path_epoch += 1;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit points to writable storage for the child's descriptor limit.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0);
+    limit.rlim_cur =
+        (socket::nonprobe_fds().unwrap() + 4 + old[0].targets.len() + 32) as libc::rlim_t;
+    // SAFETY: the initialized rlimit is borrowed only for this call in the isolated child.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    preflight(&old, &old, "boot").unwrap();
+    let error = preflight(&old, &replacement, "boot").unwrap_err();
+    assert!(
+        error.starts_with("probe_fd_budget:") && error.contains("peak=4"),
+        "{error}"
+    );
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next = manager.drain();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        (next[0].generation, next[0].state),
+        (generation, LinkState::Up)
+    );
+    assert_eq!(handle.thread().id(), tid);
+    assert!(!handle.is_finished() && !worker.stop.load(Ordering::Acquire));
 }

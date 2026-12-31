@@ -2,8 +2,8 @@
 mod slots;
 mod state;
 use serde_json::{json, Value};
-pub use state::{boot, digest, now, publish};
-use state::{nonce, private, read, ticks};
+pub use state::{boot, detail_space, digest, now, publish_bytes};
+use state::{nonce, private, publish, read, ticks, RECEIPT_LIMIT};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -44,14 +44,18 @@ fn plan(cfg: &crate::config::LoadedConfig, iface: &str, local: Option<u32>) -> V
         "probe":w.probe_mode.as_str(),"interval":w.interval_ms,"timeout":w.timeout_ms,"down":w.down_count,"up":w.up_count,
         "capacity":w.capacity.as_ref().map(|c|(&c.group,c.down,c.up,c.ceiling))})).collect::<Vec<_>>();
     let g = cfg.global;
-    json!({"iface":iface,"local_out":local,"paths":paths,"mode":g.default_mode,"sticky":g.sticky_mode,"timeout":g.sticky_timeout_s,
+    let mut value = json!({"iface":iface,"local_out":local,"paths":paths,"mode":g.default_mode,"sticky":g.sticky_mode,"timeout":g.sticky_timeout_s,
         "enabled":g.enabled,"manage_routes":cfg.manage_routes,"symmetric_return":cfg.symmetric_return,"flags":g.flags,"lan":[g.lan_ip_host,g.lan_mask_host],
         "clients":cfg.client_rules.iter().map(|c|(c.ip_host,rule(&c.rule))).collect::<Vec<_>>(),
-        "prefixes":cfg.lpm_rules.iter().map(|r|(r.net_host,r.prefix_len,rule(&r.rule))).collect::<Vec<_>>()})
+        "prefixes":cfg.lpm_rules.iter().map(|r|(r.net_host,r.prefix_len,rule(&r.rule))).collect::<Vec<_>>()});
+    if cfg.surplus_trim {
+        value["surplus_trim"] = json!(true);
+    }
+    value
 }
 
 fn prior(path: &Path, boot: &str) -> io::Result<(u32, Option<u32>)> {
-    let old = match read(path, 4096) {
+    let old = match read(path, RECEIPT_LIMIT as u64) {
         Ok(v) => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
         Err(e) => return Err(e),
@@ -90,6 +94,9 @@ pub struct Operations {
 }
 
 impl Operations {
+    pub fn grant(&self) -> Option<u32> {
+        self.owner_generation
+    }
     pub fn active(&self) -> Option<(&str, u32, u32)> {
         let applied = self.applied?;
         Some((
@@ -100,6 +107,9 @@ impl Operations {
     }
     pub fn revision(&self) -> Option<u32> {
         self.active().map(|(_, g, _)| g)
+    }
+    pub fn active_id(&self) -> &str {
+        self.active().map_or("", |a| a.0)
     }
     pub fn new(dir: &Path) -> io::Result<Self> {
         if !dir.exists() {
@@ -191,7 +201,7 @@ impl Operations {
             "topology_generation":self.generation,"phase":phase,"accepted":phase!="rejected","ready":ready,
             "degraded":!ready && phase!="verifying","effective_digest":verified,"monotonic_ms":time,"verified_ms":ready.then_some(time),
             "checks":checks,"traffic_verified":false,"traffic_evidence_id":null,"code":code,"field":null,"retryable":retry,"retry_after_s":retry.then_some(1)});
-        publish(&self.path, &record, 4096)?;
+        publish(&self.path, &record, RECEIPT_LIMIT)?;
         Ok(time)
     }
 
@@ -254,6 +264,7 @@ impl Operations {
         local: Option<u32>,
         link: Value,
     ) -> Result<(), String> {
+        self.pending = true;
         self.link = Some(link);
         // Only a successful publication creates a renewable proof. Reuse the
         // accepted operation's digest across soft health and schedule changes.
@@ -265,7 +276,6 @@ impl Operations {
         };
         // A failed atomic write must retry through confirmation, even when
         // the previous publication was already applied.
-        self.pending = true;
         let verified_ms = self
             .write("applied", "ok", Some(&digest), None)
             .map_err(|e| e.to_string())?;
@@ -336,7 +346,7 @@ pub fn acknowledged(dir: &Path, request: &str) -> io::Result<bool> {
     Ok(reg["boot_id"] == boot()?
         && reg["start_ticks"] == ticks(pid)?
         && verified(
-            &read(&dir.join("receipt.json"), 4096)?,
+            &read(&dir.join("receipt.json"), RECEIPT_LIMIT as u64)?,
             &reg,
             request,
             now()?,

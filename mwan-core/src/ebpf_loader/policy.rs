@@ -3,7 +3,7 @@ use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{Array, HashMap as BpfHashMap, MapError};
 use aya::Ebpf;
 use mwan_common::{
-    ipv4_to_lpm_key, update_wan_schedule, GlobalConfig, PolicyRule, WanSchedule, WanState,
+    update_wan_schedule, GlobalConfig, PolicyRule, WanSchedule, WanState,
     CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES, MAX_WANS,
 };
 use std::collections::HashSet;
@@ -25,9 +25,53 @@ pub(super) struct Bank {
     cfg: GlobalConfig,
     wans: [WanState; MAX_WANS],
     schedule: WanSchedule,
-    clients: Vec<(u32, PolicyRule)>,
-    prefixes: Vec<(u32, u32, PolicyRule)>,
+    rules: std::sync::Arc<crate::config::RuleImage>,
     last_id: u32,
+}
+
+// When minimum-one overflows, feed exact integer quotas to the unchanged
+// placement routine. The original weights remain in the published WAN bank.
+fn schedule(
+    wans: &[WanState; MAX_WANS],
+    count: u32,
+    previous: &WanSchedule,
+    trim: bool,
+) -> WanSchedule {
+    if !trim {
+        return update_wan_schedule(wans, count, previous);
+    }
+    let active = |w: &WanState| w.enabled != 0 && w.up != 0;
+    let total: i64 = wans
+        .iter()
+        .filter(|w| active(w))
+        .map(|w| i64::from(w.weight))
+        .sum();
+    if total == 0 {
+        return update_wan_schedule(wans, count, previous);
+    }
+    let mut quotas = *wans;
+    let mut sum = 0;
+    for w in quotas.iter_mut().filter(|w| active(w)) {
+        w.weight = (128 * i64::from(w.weight) / total).max(1) as u32;
+        sum += w.weight;
+    }
+    if sum <= 128 {
+        return update_wan_schedule(wans, count, previous);
+    }
+    while sum > 128 {
+        let Some((_, winner)) = quotas
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .filter(|(_, w)| active(w) && w.weight > 1)
+            .max_by_key(|(i, w)| i64::from(w.weight) * total - 128 * i64::from(wans[*i].weight))
+        else {
+            break;
+        };
+        winner.weight -= 1;
+        sum -= 1;
+    }
+    update_wan_schedule(&quotas, count, previous)
 }
 
 impl Bank {
@@ -62,7 +106,9 @@ impl Bank {
         let mut next = Self {
             cfg: cfg.global,
             last_id: self.last_id,
-            ..Default::default()
+            rules: std::sync::Arc::clone(&cfg.rules),
+            schedule: WanSchedule::default(),
+            wans: [WanState::default(); MAX_WANS],
         };
         next.cfg.generation = generation;
         for (w, &(up, rtt_us)) in cfg.wans.iter().zip(health) {
@@ -84,60 +130,46 @@ impl Bank {
                 retain_existing: admitted,
             };
         }
-        next.schedule = update_wan_schedule(&next.wans, next.cfg.wan_count, &previous);
-        next.clients = cfg
-            .client_rules
-            .iter()
-            .map(|r| (r.ip_host, r.rule))
-            .collect();
-        next.prefixes = cfg
-            .lpm_rules
-            .iter()
-            .map(|r| (r.prefix_len, ipv4_to_lpm_key(r.net_host), r.rule))
-            .collect();
-        next.clients.sort_unstable_by_key(|r| r.0);
-        next.prefixes.sort_unstable_by_key(|r| (r.0, r.1));
-        if !next.clients.is_empty() {
+        next.schedule = schedule(&next.wans, next.cfg.wan_count, &previous, cfg.surplus_trim);
+        if !cfg.client_rules.is_empty() {
             next.cfg.flags |= CFG_FLAG_HAS_CLIENT_RULES;
         }
-        if !next.prefixes.is_empty() {
+        if !cfg.lpm_rules.is_empty() {
             next.cfg.flags |= CFG_FLAG_HAS_LPM_RULES;
         }
-        let plain = |r: PolicyRule| PolicyRule { policy_id: 0, ..r };
         let same = self.last_id != 0
             && self.cfg.default_mode == next.cfg.default_mode
             && self.cfg.sticky_mode == next.cfg.sticky_mode
-            && self
-                .clients
-                .iter()
-                .map(|&(ip, r)| (ip, plain(r)))
-                .eq(next.clients.iter().copied())
-            && self
-                .prefixes
-                .iter()
-                .map(|&(len, ip, r)| (len, ip, plain(r)))
-                .eq(next.prefixes.iter().copied());
+            && (std::sync::Arc::ptr_eq(&self.rules, &cfg.rules)
+                || (self.rules.clients().eq(cfg.clients())
+                    && self.rules.prefixes().eq(cfg.prefixes())));
         if same {
             next.cfg.policy_id = self.cfg.policy_id;
-            next.clients.clone_from(&self.clients);
-            next.prefixes.clone_from(&self.prefixes);
         } else {
-            let mut allocate = || {
-                next.last_id = next
-                    .last_id
-                    .checked_add(1)
-                    .ok_or("policy identity exhausted")?;
-                Ok::<u32, String>(next.last_id)
-            };
-            next.cfg.policy_id = allocate()?;
-            for (_, rule) in &mut next.clients {
-                rule.policy_id = allocate()?;
-            }
-            for (_, _, rule) in &mut next.prefixes {
-                rule.policy_id = allocate()?;
-            }
+            let span = 1 + (cfg.client_rules.len() + cfg.lpm_rules.len()) as u32;
+            next.last_id = self
+                .last_id
+                .checked_add(span)
+                .ok_or("policy identity exhausted")?;
+            next.cfg.policy_id = self.last_id + 1;
         }
         Ok(next)
+    }
+
+    fn clients(&self) -> impl Iterator<Item = (u32, PolicyRule)> + '_ {
+        self.rules.clients().enumerate().map(|(i, (key, mut r))| {
+            r.policy_id = self.cfg.policy_id + 1 + i as u32;
+            (key, r)
+        })
+    }
+    fn prefixes(&self) -> impl Iterator<Item = (u32, u32, PolicyRule)> + '_ {
+        self.rules
+            .prefixes()
+            .enumerate()
+            .map(|(i, (len, key, mut r))| {
+                r.policy_id = self.cfg.policy_id + 1 + self.rules.clients().len() as u32 + i as u32;
+                (len, key, r)
+            })
     }
     pub fn stage(&self, bpf: &mut Ebpf, bank: u32) -> Result<(), String> {
         let mut wans = Array::<_, WanState>::try_from(
@@ -166,12 +198,12 @@ impl Bank {
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)?
         {
-            if self.clients.binary_search_by_key(&key, |r| r.0).is_err() {
+            if self.rules.client(key).is_none() {
                 clients.remove(&key).map_err(error)?;
             }
         }
-        for (key, value) in &self.clients {
-            if clients.get(key, 0).ok() != Some(*value) {
+        for (key, value) in self.clients() {
+            if clients.get(&key, 0).ok() != Some(value) {
                 clients.insert(key, value, 0).map_err(error)?;
             }
         }
@@ -188,17 +220,13 @@ impl Bank {
             .map_err(error)?
         {
             let pair = (key.prefix_len(), key.data());
-            if self
-                .prefixes
-                .binary_search_by_key(&pair, |r| (r.0, r.1))
-                .is_err()
-            {
+            if self.rules.exact(pair.0, pair.1).is_none() {
                 lpm.remove(&key).map_err(error)?;
             } else {
                 existing.insert(pair);
             }
         }
-        for &(len, ip, rule) in &self.prefixes {
+        for (len, ip, rule) in self.prefixes() {
             let key = LpmKey::new(len, ip);
             if !existing.contains(&(len, ip)) || lpm.get(&key, 0).ok() != Some(rule) {
                 lpm.insert(&key, rule, 0).map_err(error)?;
@@ -245,11 +273,10 @@ impl Bank {
             .take(257)
             .collect::<Result<HashSet<_>, _>>()
             .map_err(error)?;
-        if keys.len() != self.clients.len()
+        if keys.len() != self.rules.clients().len()
             || self
-                .clients
-                .iter()
-                .any(|(k, r)| !keys.contains(k) || clients.get(k, 0).ok() != Some(*r))
+                .clients()
+                .any(|(k, r)| !keys.contains(&k) || clients.get(&k, 0).ok() != Some(r))
         {
             return Err("client keyset mismatch".into());
         }
@@ -260,8 +287,8 @@ impl Bank {
             .map(|k| k.map(|k| (k.prefix_len(), k.data())))
             .collect::<Result<HashSet<_>, _>>()
             .map_err(error)?;
-        if keys.len() != self.prefixes.len()
-            || self.prefixes.iter().any(|&(len, ip, r)| {
+        if keys.len() != self.rules.prefixes().len()
+            || self.prefixes().any(|(len, ip, r)| {
                 !keys.contains(&(len, ip)) || lpm.get(&LpmKey::new(len, ip), 0).ok() != Some(r)
             })
         {
@@ -296,7 +323,7 @@ mod tests {
         let soft = start
             .prepare(&cfg, &[(true, 45)], start.schedule, 2)
             .unwrap();
-        assert_eq!(start.clients, soft.clients);
+        assert!(std::sync::Arc::ptr_eq(&start.rules, &soft.rules));
         assert_eq!(start.cfg.policy_id, soft.cfg.policy_id);
         cfg.global.default_mode = mwan_common::MODE_WEIGHTED;
         let hard = soft
@@ -310,5 +337,68 @@ mod tests {
             ..Default::default()
         };
         assert!(full.prepare(&cfg, &[(true, 0)], full.schedule, 4).is_err());
+    }
+
+    #[test]
+    fn surplus_is_opt_in_and_preserves_placement() {
+        let mut wans = [WanState {
+            enabled: 1,
+            up: 1,
+            weight: 1,
+            ..Default::default()
+        }; MAX_WANS];
+        wans[0].weight = 85;
+        wans[1].weight = 98;
+        let old = schedule(&wans, 24, &WanSchedule::default(), false);
+        let new = schedule(&wans, 24, &old, true);
+        let quota = |s: &WanSchedule| {
+            let mut q = [0; MAX_WANS];
+            for k in s.weighted_ring {
+                q[k as usize] += 1;
+            }
+            q
+        };
+        assert_eq!(quota(&old)[..2], [53, 53]);
+        let mut expected = [1; MAX_WANS];
+        expected[0] = 49;
+        expected[1] = 57;
+        assert_eq!(quota(&new), expected);
+        assert_eq!(
+            old.weighted_ring
+                .iter()
+                .zip(new.weighted_ring)
+                .filter(|(a, b)| **a != *b)
+                .count(),
+            4
+        );
+        assert_eq!(schedule(&wans, 24, &new, true), new);
+    }
+
+    #[test]
+    fn health_updates_share_all_rule_payloads_and_indices() {
+        for size in [0, 16, 256, 1024] {
+            let mut text = String::from("wan a eth1 1 10 auto none - 1000 500 3 2\n");
+            for n in (0..size).rev() {
+                text.push_str(&format!(
+                    "lpm 10.{}.{}.1/24 mode weighted\n",
+                    n / 256,
+                    n % 256
+                ));
+            }
+            for n in (0..256).rev() {
+                text.push_str(&format!("client 10.0.1.{n} mode failover\n"));
+            }
+            let cfg = crate::config::parse_config_str(&text).unwrap();
+            let mut bank = Bank::default();
+            for generation in 1..=100 {
+                bank = bank
+                    .prepare(&cfg, &[(true, generation)], bank.schedule, generation)
+                    .unwrap();
+                assert!(std::sync::Arc::ptr_eq(&bank.rules, &cfg.rules));
+                assert_eq!(bank.cfg.policy_id, 1);
+            }
+            text.push_str("client 10.0.1.255 mode weighted\n");
+            assert!(crate::config::parse_config_str(&text).is_err());
+        }
     }
 }
